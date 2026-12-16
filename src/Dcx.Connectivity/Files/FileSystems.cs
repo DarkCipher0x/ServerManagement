@@ -220,7 +220,10 @@ public sealed class LocalFs : IFileSystem
         var bad = Path.GetInvalidFileNameChars();
         var s = string.Concat(name.Select(c => c is '\\' or '/' or ':' || bad.Contains(c) ? '_' : c));
         s = s.TrimEnd(' ', '.');   // "." and ".." end up empty here; "foo." / "foo " are not what Windows would create either
-        return s.Length == 0 ? "_" : s;
+        if (s.Length == 0) return "_";
+        // A server's "CON", "nul.txt" or "COM1.log" would open a device on Windows, not a file: prefixed like the portal's downloads.
+        var stem = s.Split('.')[0].TrimEnd(' ');
+        return System.Text.RegularExpressions.Regex.IsMatch(stem, "^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])$", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ? "_" + s : s;
     }
 
     public string Parent(string path)

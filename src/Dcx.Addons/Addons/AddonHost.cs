@@ -23,6 +23,11 @@ public static class AddonHost
     /// <summary>The shared library's hosts and credentials (ADR-033), and its audit of a shared credential given to an add-on
     /// (credential, add-on id): registered by the app, since the library sits above the add-ons (0.2.0 phase 6).</summary>
     public static Func<IEnumerable<HostEntry>> SharedHosts { get; set; } = () => Enumerable.Empty<HostEntry>();
+
+    /// <summary>The hosts hosts.list shows: saved hosts, and shared library hosts with library.read unless the Team
+    /// category is locked (ADR-130, 2026-11-28 review: shared hosts are the Team category's too).</summary>
+    public static IEnumerable<HostEntry> HostsFor(bool libraryRead) => AppData.Current.Hosts.Where(h => !h.IsAdHoc)
+        .Concat(libraryRead && !Locks.IsCategoryLocked("team") ? SharedHosts() : Enumerable.Empty<HostEntry>());
     public static Func<IEnumerable<Credential>> SharedCredentials { get; set; } = () => Enumerable.Empty<Credential>();
     public static Action<Credential, string>? SharedCredentialGiven { get; set; }
 
@@ -59,6 +64,8 @@ public static class AddonHost
             return Fail($"The add-on's files no longer match what you approved ({tamper}). It was disabled; reinstall it from a trusted package.", "blocked");
         }
 
+        // ADR-126: the app's folders carry the "no read up" label before any add-on runs.
+        await LabelledFolders.Ready;
         var entry = Path.Combine(a.Folder, a.Manifest.Entry);
         var data = AddonPackages.DataFolder(a.Id);
         Directory.CreateDirectory(data);
@@ -204,6 +211,7 @@ public static class AddonHost
 
     private static async Task<JsonNode?> Call(InstalledAddon a, string method, JsonObject p, AddonContext ctx, List<string> log, CancellationToken ct)
     {
+        AddonApi.RefuseLockedCategories(method, p, ctx);   // ADR-130: a locked category refuses the route before its handler runs
         switch (method)
         {
             case "app.info":
@@ -221,8 +229,7 @@ public static class AddonHost
                 if (Locks.IsCategoryLocked("hosts")) throw new AddonError(-32001, "the Hosts category is locked in the app");
                 // Shared library hosts (ADR-033) only with library.read, flagged; never a secret either way.
                 // 0.5.1 #10: a padlocked host is listed by name only (add-ons never use locked items).
-                return J(AppData.Current.Hosts.Where(h => !h.IsAdHoc)
-                    .Concat(a.Granted.Contains("library.read") ? SharedHosts() : Enumerable.Empty<HostEntry>())
+                return J(HostsFor(a.Granted.Contains("library.read"))
                     .Select(h => Locks.IsLocked("host:" + h.Id) ? (object)new { h.Id, name = h.Display, locked = true }
                         : new { h.Id, name = h.Display, h.Address, h.Port, user = h.Username, folder = h.Group, environment = Envs.For(h), shared = h.IsShared, library = h.SharedFrom }));
             case "incidents.active":
@@ -282,10 +289,21 @@ public static class AddonHost
                 Need(a, "credentials.request");
                 var reason = Str(p, "reason", 300, required: true);
                 var c = CredentialPrompt(a, reason);
-                AuditLog.Write("you", "addons", c == null ? "credential request DENIED" : "credential given to add-on", $"{a.Id}: {reason}" + (c != null ? $" → {c.Name}" : ""));
-                log.Add(c == null ? "credential request denied" : $"credential “{c.Name}” given");
-                if (c == null) throw new AddonError(-32003, "the user declined");
-                Locks.Refuse("cred:" + c.Id, "addon:" + a.Id);
+                if (c == null)
+                {
+                    AuditLog.Write("you", "addons", "credential request DENIED", $"{a.Id}: {reason}");
+                    log.Add("credential request denied");
+                    throw new AddonError(-32003, "the user declined");
+                }
+                // The locks first, then the record (2026-11-28 review: a refused credential was audited as given).
+                try
+                {
+                    Locks.Refuse("cred:" + c.Id, "addon:" + a.Id);
+                    AddonApi.RefuseCategories(AddonApi.CredentialCategories(c));   // ADR-130: team, Bitwarden or Password Safe locked
+                }
+                catch (Exception) { AuditLog.Write("you", "addons", "credential request refused (locked)", $"{a.Id}: {reason} → {c.Name}"); log.Add($"credential “{c.Name}” refused (locked)"); throw; }
+                AuditLog.Write("you", "addons", "credential given to add-on", $"{a.Id}: {reason} → {c.Name}");
+                log.Add($"credential “{c.Name}” given");
                 if (c.IsShared) SharedCredentialGiven?.Invoke(c, a.Id);   // the library audits it (ADR-033)
                 var v = ExternalCredentials.Resolve(c, "the add-on " + a.Id)!;   // 0.6.17 (ADR-096): kept in Bitwarden or Password Safe, read for this request
                 return J(new { name = v.Name, username = v.Username, secret = v.Secret });

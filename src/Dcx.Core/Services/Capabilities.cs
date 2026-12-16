@@ -16,7 +16,8 @@ public sealed record CapabilityContext(Func<string, string, HostEntry?, Task<boo
 /// capability needs (the "ai" module for the AI Engineer's terminal target); while that module isn't loaded the
 /// capability is not listed and a call to it fails like an unknown one (0.2.0 phase 5).</summary>
 public sealed record Capability(string Name, string Description, CapabilityRisk Risk, (string Name, string Type, string Desc, bool Required)[] Params,
-    Func<JsonObject, CapabilityContext, CancellationToken, Task<string>> Run, bool GatesItself = false, string? Module = null);
+    Func<JsonObject, CapabilityContext, CancellationToken, Task<string>> Run, bool GatesItself = false, string? Module = null,
+    string[]? LockCategories = null);
 
 /// <summary>
 /// The app's capability registry (ADR-028 as the AI tool registry; 0.2.0 phase 2: the one list every caller uses — the
@@ -100,14 +101,53 @@ public static class Capabilities
         };
     }
 
+    /// <summary>ADR-130 (2026-11 review, gap 6): the lock categories (<see cref="Locks.Categories"/> keys) each built-in
+    /// capability touches, checked for add-on and local-API callers. A capability can also declare its own
+    /// (<see cref="Capability.LockCategories"/>); a module add-on's tools touch none of the app's categories. A capability
+    /// declared nowhere can't be called by add-ons or the local API (the self-test fails on one).</summary>
+    public static readonly IReadOnlyDictionary<string, string[]> CategoryTable = BuildCategoryTable();
+
+    private static Dictionary<string, string[]> BuildCategoryTable()
+    {
+        var d = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        void Set(string[] cats, params string[] names) { foreach (var n in names) d[n] = cats; }
+        Set(new[] { "hosts" }, "list_hosts", "host_overview", "read_logs", "list_services", "service_action", "run_command", "list_terminal_sessions",
+            "terminal_run", "terminal_read_screen", "terminal_send_keys", "terminal_interrupt", "terminal_switch_target", "terminal_open_session");
+        Set(new[] { "commander", "hosts" }, "list_files", "read_file", "transfer_files", "make_directory", "rename_path", "delete_path");
+        Set(new[] { "commander" }, "transfer_status");
+        Set(new[] { "cloud" }, "vultr_list_instances", "vultr_instance_action", "vultr_deploy_server", "vultr_get", "cloud_list_instances", "cloud_instance_action", "cloud_list", "cloud_action");
+        Set(new[] { "infra" }, "infra_list_providers", "infra_inventory", "infra_action", "infra_actions");
+        Set(new[] { "notes" }, "search_notes", "read_note", "create_note", "append_to_note");
+        Set(new[] { "incidents" }, "list_incidents", "read_incident", "create_incident", "add_to_incident");
+        Set(new[] { "portals" }, "portal_list", "portal_open");
+        Set(new[] { "team" }, "library_list");
+        Set(Array.Empty<string>(), "current_context", "read_pdf");
+        return d;
+    }
+
+    /// <summary>The capability's lock categories, or null when it declares none (add-ons and the local API are refused).</summary>
+    public static string[]? LockCategoriesOf(Capability c) =>
+        c.LockCategories ?? (CategoryTable.TryGetValue(c.Name, out var v) ? v : c.Module is { } m && m != "ai" ? Array.Empty<string>() : null);
+
     /// <summary>Runs a capability. Read capabilities ask unless auto-approve is on (those that gate themselves ask with
     /// their own wording); private reads and changes always ask inside their handlers, with the exact details.</summary>
     public static async Task<string> RunAsync(string name, JsonObject args, CapabilityContext ctx, CancellationToken ct)
     {
         var t = Find(name) ?? throw new InvalidOperationException(UnavailableBecause(name) is { } m ? $"capability unavailable ({m.ToUpperInvariant()} off): {name}" : $"unknown tool {name}");
-        if (t.Risk == CapabilityRisk.Read && !t.GatesItself && !AppSettings.Current.AiAutoApproveReadOnly && !await ctx.Approve($"AI: {name.Replace('_', ' ')}", Brief(args), null))
+        bool addon = ctx.Actor.StartsWith("addon:", StringComparison.Ordinal), external = addon || ctx.Actor.StartsWith("api", StringComparison.Ordinal);
+        // ADR-130: add-ons and the local API never reach a locked category, whatever the capability does inside. Checked
+        // before any question (2026-11-28 review: the user was asked, then refused).
+        if (external)
+        {
+            if (LockCategoriesOf(t) is not { } cats) throw new UnauthorizedAccessException($"{name} declares no lock category, so add-ons and the local API can't call it");
+            foreach (var c in cats)
+                if (Locks.IsCategoryLocked(c)) throw new UnauthorizedAccessException($"{Locks.FindCategory(c)?.Title ?? c} is locked; add-ons can't use locked categories");
+        }
+        // "Let the AI read … without asking" covers the AI, never an add-on (2026-11-28 review; as for file and log reads).
+        bool autoRead = AppSettings.Current.AiAutoApproveReadOnly && !addon;
+        if (t.Risk == CapabilityRisk.Read && !t.GatesItself && !autoRead && !await ctx.Approve($"AI: {name.Replace('_', ' ')}", Brief(args), null))
             return "User declined.";
-        if (!ctx.Actor.StartsWith("addon:", StringComparison.Ordinal) && !ctx.Actor.StartsWith("api", StringComparison.Ordinal)) return await t.Run(args, ctx, ct);
+        if (!external) return await t.Run(args, ctx, ct);
         var before = Locks.Strict.Value;
         Locks.Strict.Value = ctx.Actor;   // 0.5.1 #10: add-ons and the local API never use locked items
         try { return await t.Run(args, ctx, ct); }

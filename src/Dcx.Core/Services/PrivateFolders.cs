@@ -52,8 +52,15 @@ public static class PrivateFolders
             }
         }
         Done[full] = why;
+        // Keys for OpenSSH, .rdp files, the Bitwarden CLI's data, share files: never readable by a sandboxed add-on. The
+        // browser profile is left out (its own Low-integrity helpers read it).
+        if (!Browser.ContainsKey(full) && !Path.GetFileName(full).StartsWith("WebView2", StringComparison.OrdinalIgnoreCase) && !full.Contains("-webview2", StringComparison.OrdinalIgnoreCase))
+            NoReadUp.Apply(full);
         return dir;
     }
+
+    /// <summary>Browser engine profiles (registered by <see cref="Prepare"/>).</summary>
+    private static readonly ConcurrentDictionary<string, bool> Browser = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Encrypts what is already in the folder (files written before it was marked). Files that are open are
     /// skipped (done at a later start). Returns how many files were encrypted now.</summary>
@@ -115,6 +122,7 @@ public static class PrivateFolders
     {
         try
         {
+            Browser[Path.GetFullPath(dir).TrimEnd('\\')] = true;
             Ensure(dir);
             if (!IsEncrypted(dir)) return;
             EncryptExisting(dir, out _);

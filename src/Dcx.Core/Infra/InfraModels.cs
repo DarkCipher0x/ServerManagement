@@ -24,6 +24,9 @@ public sealed class ProviderConfig
     public string Environment { get; set; } = "LAB";
     /// <summary>proxmox: SHA-256 of the server certificate the user trusted (TOFU pinning for self-signed certs).</summary>
     public string TlsSha256 { get; set; } = "";
+    /// <summary>aap (0.6.55, ADR-125): a private root CA (PEM, the certificate only, public) trusted for this connection
+    /// alone instead of Windows' roots. Empty = Windows' trust (or the pin above).</summary>
+    public string TlsCaPem { get; set; } = "";
     /// <summary>Auto-refresh while the Infrastructure screen is open: 0 = off (default; nothing polls by itself).</summary>
     public int RefreshSeconds { get; set; }
     /// <summary>unifi (0.6.16): the console's id for the UniFi Cloud Connector (Endpoint = https://api.ui.com); empty = the

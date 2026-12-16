@@ -370,7 +370,7 @@ registered `MsRdpClient`; properties through `IDispatch`, the password through `
 - `OllamaClient` (base URL: this PC, LAN, or through an SSH tunnel), `FoundryManager` (hands-off Foundry Local: winget
   install, service start, health probe, repair, model choice from this PC's catalogue, download and load), `AiHardware` +
   `AiDefaults` (RAM/GPU/NPU facts → the default model), `AiResourceGuard` (caps context and unloads idle local models under
-  memory pressure; never kills anything), `ClaudeCode` (Claude Code CLI pointed at a local Ollama).
+  memory pressure; never kills anything), `ClaudeCode` (Claude Code CLI: the Claude API with the Anthropic engine, otherwise pointed at a local Ollama).
 
 ### The agent loop and tools
 - **`AiAgent.RunAsync`** is the multi-step loop both AI surfaces use: plan → tool calls → observe → continue, up to

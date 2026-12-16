@@ -181,7 +181,7 @@ public static class AiSettingsCards
         v.Loaded += async (_, _) => { if (rec == null) await Detect(refresh: false); };
 
         // Claude Code
-        var ccModel = Tb(s.ClaudeCodeModel, 220); ccModel.ToolTip = "Empty = same as the Ollama model. Large context + good tool use, e.g. qwen3-coder:30b or gpt-oss:20b";
+        var ccModel = Tb(s.ClaudeCodeModel, 220); ccModel.ToolTip = "With the Anthropic engine: a Claude model (e.g. claude-sonnet-5-5 or sonnet); empty = Claude Code's own default. Otherwise an Ollama model: empty = same as the Ollama model; large context + good tool use, e.g. qwen3-coder:30b or gpt-oss:20b";
         var ccWork = Tb(s.ClaudeCodeWorkspace, 360); ccWork.ToolTip = "Empty = Documents\\DarkCipher Systems\\claude-workspace, or a local app folder when Documents is synchronised (OneDrive etc.)";
         var ccStatus = new TextBlock { Style = (Style)v.FindResource("Hint"), TextWrapping = TextWrapping.Wrap };
         void ApplyCc() { s.ClaudeCodeModel = ccModel.Text.Trim(); s.ClaudeCodeWorkspace = ccWork.Text.Trim(); v.Save(); }
@@ -200,7 +200,9 @@ public static class AiSettingsCards
                 if (st == null) return;
             }
             else st = await ClaudeCode.DetectAsync();
-            ccStatus.Text = $"Claude Code: {st.ClaudePath ?? "not found"} · Ollama: {st.OllamaVersion ?? "not reachable"} at {st.OllamaUrl} · model {st.Model}" + (st.Problem != null ? "\n✕ " + st.Problem : "\n✓ ready — opens in " + ClaudeCode.Workspace);
+            ccStatus.Text = (st.ClaudeApi
+                ? $"Claude Code: {st.ClaudePath ?? "not found"} · Claude API at {st.ApiUrl} (Claude Code's own sign-in) · model {(st.Model.Length > 0 ? st.Model : "Claude Code's default")}"
+                : $"Claude Code: {st.ClaudePath ?? "not found"} · Ollama: {st.OllamaVersion ?? "not reachable"} at {st.OllamaUrl} · model {st.Model}") + (st.Problem != null ? "\n✕ " + st.Problem : "\n✓ ready — opens in " + ClaudeCode.Workspace);
         }
         v.Loaded += async (_, _) => { if (ccStatus.Text.Length == 0) await CheckCc(onOpen: true); };
 
@@ -240,9 +242,9 @@ public static class AiSettingsCards
             v.ProtectedCheck("ai.redactSecrets", "Mask secrets (keys, passwords, tokens) before anything is sent to a model"),
             CloudAiPanel(v, () => Id() switch { "openai" => oUrl.Text.Trim(), "openai-api" => xUrl.Text.Trim(), "anthropic" => aUrl.Text.Trim(), "npu" => fUrl.Text.Trim(), _ => url.Text.Trim() }),
             v.Check("Pause automatic AI work on battery power", s.AiPauseOnBattery, v => s.AiPauseOnBattery = v),
-            v.L("CLAUDE CODE WITH A LOCAL MODEL (via Ollama's Anthropic-compatible API)"),
+            v.L("CLAUDE CODE (the Claude API when the engine is Anthropic, otherwise a local model via Ollama)"),
             v.Row(v.Labeled("MODEL", ccModel), v.Labeled("WORKSPACE FOLDER", ccWork)),
-            v.Row(v.Btn("Check", async () => await CheckCc()), v.Btn("Open Claude Code (local)", async () => { ApplyCc(); await ClaudeCode.LaunchAsync(); }, "PrimaryButton"), v.Btn("Copy install command", () => Menus.Clip("irm https://claude.ai/install.ps1 | iex"))),
+            v.Row(v.Btn("Check", async () => await CheckCc()), v.Btn("Open Claude Code", async () => { ApplyCc(); await ClaudeCode.LaunchAsync(); }, "PrimaryButton"), v.Btn("Copy install command", () => Menus.Clip("irm https://claude.ai/install.ps1 | iex"))),
             ccStatus);
     }
 

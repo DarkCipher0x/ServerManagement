@@ -224,13 +224,13 @@ public static partial class SelfTest
                 Send @{ method = 'done'; params = @{ text = ($r | ConvertTo-Json -Compress); show = $false } }
                 """;
             byte[] Sdk(string name) { using var rs = typeof(SelfTest).Assembly.GetManifestResourceStream("sdk/" + name)!; using var ms = new MemoryStream(); rs.CopyTo(ms); return ms.ToArray(); }
-            string Pack(string version, string[] perms, string? evilEntry = null, string? permOverride = null, int api = 2, string? scriptOverride = null, string id = "com.example.selftest", int timeout = 5)
+            string Pack(string version, string[] perms, string? evilEntry = null, string? permOverride = null, int api = 2, string? scriptOverride = null, string id = "com.example.selftest", int timeout = 5, string publisher = "Self-test")
             {
                 var path = Path.Combine(work, $"{id}-{version}{(evilEntry != null ? "-evil" : "")}.dcxaddon");
                 if (File.Exists(path)) File.Delete(path);
                 var manifest = JsonSerializer.Serialize(new
                 {
-                    api, id, name = "Self-test add-on", version, publisher = "Self-test", description = "probe",
+                    api, id, name = "Self-test add-on", version, publisher, description = "probe",
                     entry = "test.ps1", timeoutSeconds = timeout, permissions = permOverride != null ? new[] { permOverride } : perms,
                     commands = new[] { "probe", "cred", "crash", "hang", "flood", "bad", "full" }.Select(c => new { id = c, title = c, context = c == "probe" ? "host" : "global" }),
                 });
@@ -253,6 +253,198 @@ public static partial class SelfTest
                 var rid = sp.IntegrityRid();
                 if (rid != 0x1000) throw new Exception($"sandbox integrity RID 0x{rid:X} (expected Low 0x1000)");
             }
+            // 2026-11 review: a sandboxed add-on can't read the store, the keyring or a private cache folder ("no read up"
+            // label), while a file outside them stays readable (so the probe itself works).
+            string SandboxType(string file)
+            {
+                using var sp = Addons.SandboxProcess.Start($"\"{Path.Combine(Environment.SystemDirectory, "cmd.exe")}\" /c type \"{file}\"", Environment.SystemDirectory, new Dictionary<string, string> { ["SystemRoot"] = Environment.GetEnvironmentVariable("SystemRoot")! });
+                var outTask = new StreamReader(sp.StdOut).ReadToEndAsync();
+                var errTask = new StreamReader(sp.StdErr).ReadToEndAsync();
+                if (!Task.WaitAll(new Task[] { outTask, errTask }, 10000)) throw new Exception("sandbox probe hung");
+                return outTask.Result + errTask.Result;
+            }
+            var keyring = Directory.GetFiles(SecureStore.DataDir, "keyring*").FirstOrDefault() ?? throw new Exception("no keyring in the scratch store");
+            var tmpKeyDir = PrivateFolders.Ensure(SecureStore.DataDir.TrimEnd('\\') + "-private-probe");   // a scratch private folder, not the installation's
+            var tmpKey = Path.Combine(tmpKeyDir, "selftest-noreadup.txt"); File.WriteAllText(tmpKey, "private-probe-7c1");   // secret-scan: example (a synthetic probe value, not a key)
+            var openFile = Path.Combine(a.Folder, "test.ps1");
+            try
+            {
+                var kr = SandboxType(keyring); var tk = SandboxType(tmpKey); var ok1 = SandboxType(openFile);
+                if (kr.Contains('{') || !kr.Contains("denied", StringComparison.OrdinalIgnoreCase)) throw new Exception("a sandboxed process read the keyring: " + kr[..Math.Min(60, kr.Length)]);
+                if (tk.Contains("private-probe-7c1")) throw new Exception("a sandboxed process read a private cache file");
+                if (!ok1.Contains("$ErrorActionPreference")) throw new Exception("control: the sandbox couldn't read its own add-on file: " + ok1[..Math.Min(80, ok1.Length)]);
+            }
+            finally { File.Delete(tmpKey); }
+
+            // ADR-126 (2026-11 review, gap 1): the fixed list, in a scratch layout (a cache with private entries, the add-ons'
+            // and the browser's folders as exceptions, a loose file, and a home folder). A Low-integrity probe reads none of
+            // the private files and can't list the cache, but still reads (and runs PowerShell in) the exceptions.
+            var lfBase = SecureStore.DataDir.TrimEnd('\\') + "-labels";
+            string SandboxRun(string args, string cwd)
+            {
+                using var lfSp = Addons.SandboxProcess.Start(args, cwd, new Dictionary<string, string> { ["SystemRoot"] = Environment.GetEnvironmentVariable("SystemRoot")! });
+                var lfOut = new StreamReader(lfSp.StdOut).ReadToEndAsync();
+                var lfErr = new StreamReader(lfSp.StdErr).ReadToEndAsync();
+                if (!Task.WaitAll(new Task[] { lfOut, lfErr }, 30000)) throw new Exception("sandbox probe hung");
+                return lfOut.Result + lfErr.Result;
+            }
+            string Icacls(string lfPath)
+            {
+                using var lfIc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "icacls.exe"), $"\"{lfPath}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+                var lfText = lfIc.StandardOutput.ReadToEnd(); lfIc.WaitForExit(10000); return lfText;
+            }
+            try
+            {
+                if (Directory.Exists(lfBase)) Directory.Delete(lfBase, true);
+                string LfFile(string rel, string text) { var lfF = Path.Combine(lfBase, rel); Directory.CreateDirectory(Path.GetDirectoryName(lfF)!); File.WriteAllText(lfF, text); return lfF; }
+                var lfCache = Path.Combine(lfBase, "cache"); var lfHome = Path.Combine(lfBase, "home");
+                var lfPrivate = new[]
+                {
+                    LfFile(@"cache\tmp\private.txt", "lf-private-41"), LfFile(@"cache\loose.txt", "lf-root-42"),
+                    LfFile(@"cache\update-ready\run\x.txt", "lf-update-43"), LfFile(@"home\snapshots\snap.txt", "lf-home-44"),
+                };
+                var lfAddon = LfFile(@"cache\addons\com.example\1.0.0\prog.txt", "lf-addon-45");
+                var lfWeb = LfFile(@"cache\WebView2\Default\f.txt", "lf-web-46");
+                var lfFailed = LabelledFolders.Apply(LabelledFolders.Roots(SecureStore.DataDir, lfHome, DcxManager.Services.Log.Dir, lfCache));
+                if (lfFailed.Count > 0) throw new Exception("labelling failed: " + string.Join("; ", lfFailed));
+                var cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+                foreach (var lfF in lfPrivate)
+                    if (SandboxRun($"\"{cmdExe}\" /c type \"{lfF}\"", Environment.SystemDirectory).Contains("lf-")) throw new Exception("a sandboxed process read " + Path.GetRelativePath(lfBase, lfF));
+                if (!SandboxRun($"\"{cmdExe}\" /c type \"{lfAddon}\"", Environment.SystemDirectory).Contains("lf-addon-45") || !SandboxRun($"\"{cmdExe}\" /c type \"{lfWeb}\"", Environment.SystemDirectory).Contains("lf-web-46"))
+                    throw new Exception("an exception (add-on install or browser folder) became unreadable at Low");
+                var lfList = SandboxRun($"\"{cmdExe}\" /c dir /b \"{lfCache}\"", Environment.SystemDirectory);
+                if (lfList.Contains("addons") || lfList.Contains("loose.txt")) throw new Exception("a sandboxed process listed the cache root");
+                var psExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+                var lfPs = SandboxRun($"\"{psExe}\" -NoLogo -NoProfile -NonInteractive -Command Get-Content prog.txt", Path.GetDirectoryName(lfAddon)!);
+                if (!lfPs.Contains("lf-addon-45")) throw new Exception("PowerShell at Low couldn't read its own add-on folder under the labelled cache: " + lfPs[..Math.Min(200, lfPs.Length)]);
+                // The add-ons' data folders are outside every labelled root (they must stay readable and writable at Low).
+                var lfData = Path.GetDirectoryName(Addons.AddonPackages.DataFolder("x"))!;
+                foreach (var lfR in LabelledFolders.Roots(SecureStore.DataDir, SecureStore.HomeDir, DcxManager.Services.Log.Dir, AppInfo.CacheDir))
+                    foreach (var lfLow in new[] { lfData, AppInfo.LocalLowVendorDir })
+                        if ((lfLow + "\\").StartsWith(lfR.Path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) throw new Exception("add-on data under a labelled root: " + lfR.Path);
+                if (Icacls(lfData).Contains(",NR")) throw new Exception("the add-on data folder carries a no-read-up label");
+                // A folder that can't be labelled (simulated, as on FAT or a network drive) is reported, never fatal or silent.
+                var lfBad = Path.Combine(lfBase, "fat"); Directory.CreateDirectory(lfBad);
+                NoReadUp.FailForTest = lfP => lfP.Equals(lfBad, StringComparison.OrdinalIgnoreCase) ? 50 : 0;
+                try
+                {
+                    var lfBadResult = LabelledFolders.Apply(new[] { new LabelledFolders.Root(lfBad, true) });
+                    if (lfBadResult.Count != 1 || !NoReadUp.Failures.ContainsKey(lfBad) || !PrivacyReport.PostureItems().Any(lfQ => lfQ.Name == "Add-on isolation" && lfQ.Level == PrivacyLevel.Warn))
+                        throw new Exception("a labelling failure wasn't reported");
+                }
+                finally { NoReadUp.FailForTest = null; NoReadUp.Failures.TryRemove(lfBad, out _); }
+                if (!PrivacyReport.PostureItems().Any(lfQ => lfQ.Name == "Add-on isolation" && lfQ.Level == PrivacyLevel.Good)) throw new Exception("posture row after the failure was cleared");
+                var lfEvidence = new StringBuilder();
+                foreach (var lfE in new[] { lfCache, Path.Combine(lfCache, "loose.txt"), Path.Combine(lfCache, "tmp"), Path.Combine(lfCache, "update-ready"), Path.Combine(lfCache, "addons"), Path.Combine(lfCache, "WebView2"), lfHome, SecureStore.DataDir, DcxManager.Services.Log.Dir, lfData })
+                    lfEvidence.AppendLine(Icacls(lfE));
+                File.WriteAllText(SecureStore.DataDir.TrimEnd('\\') + "-labels-icacls.txt", lfEvidence.ToString());
+                Ok("app folders (ADR-126): the fixed list labelled (store, home, logs: whole tree; cache: the root itself and each entry but add-ons, browser profile and web assets); a Low-integrity probe can't read the cache's private entries, a loose file, update staging or the home's snapshots, can't list the cache, but reads and runs PowerShell in its add-on folder and reads the browser folder; add-on data folders are outside every labelled root; a folder that can't be labelled is reported under Security & privacy");
+            }
+            catch (Exception ex) { Fail("app folders (ADR-126)", ex); }
+            finally { try { if (Directory.Exists(lfBase)) Directory.Delete(lfBase, true); } catch { } }
+
+            // 2026-11-28 review (ADR-126): folders made during the session, after the start-up labelling pass. A VPN config
+            // written into a folder that didn't exist yet, and a folder labelled, deleted and made again, are unreadable at Low;
+            // an unlabelled control folder is readable (so the probe proves the label, not the DACL).
+            var lsBase = SecureStore.DataDir.TrimEnd('\\') + "-late-labels";
+            try
+            {
+                if (Directory.Exists(lsBase)) Directory.Delete(lsBase, true);
+                var lsCmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+                string LsType(string lsF) => SandboxRun($"\"{lsCmd}\" /c type \"{lsF}\"", Environment.SystemDirectory);
+                var lsCtl = Path.Combine(lsBase, "control", "c.txt"); Directory.CreateDirectory(Path.GetDirectoryName(lsCtl)!); File.WriteAllText(lsCtl, "ls-control-50");
+                if (!LsType(lsCtl).Contains("ls-control-50")) throw new Exception("control: the sandbox couldn't read an unlabelled scratch file");
+                var lsVpn = DcxManager.Vpn.VpnFiles.WriteIn(Path.Combine(lsBase, "vpn"), "probe", ".conf", "ls-vpn-51");
+                if (LsType(lsVpn).Contains("ls-vpn-51")) throw new Exception("a sandboxed process read a VPN config written into a new folder");
+                var lsAgain = Path.Combine(lsBase, "again");
+                Directory.CreateDirectory(lsAgain);
+                if (NoReadUp.Apply(lsAgain) is { } lsWhy) throw new Exception("labelling failed: " + lsWhy);
+                Directory.Delete(lsAgain, true);
+                Directory.CreateDirectory(lsAgain);
+                var lsAgainFile = Path.Combine(lsAgain, "x.txt"); File.WriteAllText(lsAgainFile, "ls-again-52");
+                if (NoReadUp.Apply(lsAgain) is { } lsWhy2) throw new Exception("labelling the new folder failed: " + lsWhy2);
+                if (LsType(lsAgainFile).Contains("ls-again-52")) throw new Exception("a folder made again in the same session kept no label (stale cache)");
+                Ok("app folders made during the session (ADR-126, 2026-11-28 review): a VPN config written into a folder made after start-up and a folder labelled, deleted and made again are unreadable at Low; an unlabelled control is readable");
+            }
+            catch (Exception ex) { Fail("app folders made during the session (ADR-126)", ex); }
+            finally { try { if (Directory.Exists(lsBase)) Directory.Delete(lsBase, true); } catch { } }
+
+            // ADR-130 (2026-11 review, gap 6): every add-on route and every capability declares its lock categories, and a locked
+            // category refuses it before the handler runs (-32001 on the bridge); app.call is checked in Capabilities.RunAsync.
+            try
+            {
+                string[] fixedRoutes = { "app.info", "app.capabilities", "app.call", "ui.notify", "hosts.list", "incidents.active", "incidents.list", "incidents.addEvent", "notes.search", "notes.create", "terminal.screen", "files.pick", "credentials.request" };
+                var routes = Addons.AddonApi.RouteDeclarations();
+                var undeclared = fixedRoutes.Where(f => !routes.Any(x => x.Route == f)).Concat(routes.Where(x => !x.Declared).Select(x => x.Route)).ToList();
+                if (undeclared.Count > 0) throw new Exception("routes without lock categories: " + string.Join(", ", undeclared));
+                var catKeys = Locks.Categories.Select(c => c.Key).ToHashSet();
+                var badCaps = Capabilities.All.Where(c => Capabilities.LockCategoriesOf(c) is not { } cs || cs.Any(k => !catKeys.Contains(k))).Select(c => c.Name).ToList();
+                if (badCaps.Count > 0) throw new Exception("capabilities without valid lock categories: " + string.Join(", ", badCaps));
+                var ecHost = AppData.Current.Hosts.First(h => h.Name == "selftest-host");
+                var ecCtx = new Addons.AddonContext(ecHost);
+                int ecPairs = 0;
+                foreach (var (route, _) in routes)
+                {
+                    var ecP = new System.Text.Json.Nodes.JsonObject { ["hostId"] = ecHost.Id, ["screen"] = "notes", ["view"] = "commander" };
+                    foreach (var cat in Addons.AddonApi.CategoriesOf(route, ecP, ecCtx).Distinct().ToList())
+                    {
+                        if (Locks.Set("cat:" + cat, cat, Locks.Uac) != Locks.Result.Ok) throw new Exception("could not lock " + cat);
+                        try
+                        {
+                            try { Addons.AddonApi.RefuseLockedCategories(route, ecP, ecCtx); throw new Exception($"{route} passed with {cat} locked"); }
+                            catch (Addons.AddonHost.AddonError e) when (e.Code == -32001) { }
+                        }
+                        finally { Locks.Remove("cat:" + cat); Locks.ResetForTest(); }
+                        Addons.AddonApi.RefuseLockedCategories(route, ecP, ecCtx);   // unlocked: passes
+                        ecPairs++;
+                    }
+                }
+                if (ecPairs < 14) throw new Exception("only " + ecPairs + " route/category pairs checked");
+                // app.call: refused for add-ons and the local API while Hosts is locked; allowed again once unlocked.
+                int ecAsked = 0;
+                var ecAddon = new CapabilityContext((_, _, _) => { ecAsked++; return Task.FromResult(true); }, "addon:com.example.selftest");
+                var ecApi = new CapabilityContext((_, _, _) => { ecAsked++; return Task.FromResult(true); }, "api");
+                if (Locks.Set("cat:hosts", "Hosts", Locks.Uac) != Locks.Result.Ok) throw new Exception("could not lock hosts");
+                try
+                {
+                    foreach (var ec in new[] { ecAddon, ecApi })
+                    {
+                        try { await Capabilities.RunAsync("list_hosts", new System.Text.Json.Nodes.JsonObject(), ec, CancellationToken.None); throw new Exception("list_hosts ran for " + ec.Actor + " with Hosts locked"); }
+                        catch (UnauthorizedAccessException) { }
+                    }
+                }
+                finally { Locks.Remove("cat:hosts"); Locks.ResetForTest(); }
+                if (ecAsked != 0) throw new Exception("the user was asked before a locked category refused app.call");
+                // 2026-11-28 review: the AI's "read without asking" covers the AI only. With it on, an add-on is still asked
+                // (and declining stops it); the local API keeps its behaviour.
+                var ecSaved = AppSettings.Current.AiAutoApproveReadOnly;
+                AppSettings.Current.AiAutoApproveReadOnly = true;
+                try
+                {
+                    // A Read capability that doesn't gate itself (list_hosts does, and never asks anyone); declined, so it never runs.
+                    var ecRead = Capabilities.All.FirstOrDefault(c => c.Risk == CapabilityRisk.Read && !c.GatesItself && Capabilities.LockCategoriesOf(c) is { } cs && !cs.Any(Locks.IsCategoryLocked))
+                        ?? throw new Exception("no Read capability without its own gate to check");
+                    var ecNo = new CapabilityContext((_, _, _) => { ecAsked++; return Task.FromResult(false); }, "addon:com.example.selftest");
+                    if (await Capabilities.RunAsync(ecRead.Name, new System.Text.Json.Nodes.JsonObject(), ecNo, CancellationToken.None) != "User declined." || ecAsked != 1) throw new Exception($"an add-on's read ({ecRead.Name}) ran without asking under the AI's auto-approve");
+                    ecAsked = 0;
+                    var ecListed = await Capabilities.RunAsync("list_hosts", new System.Text.Json.Nodes.JsonObject(), ecAddon, CancellationToken.None);
+                    if (!ecListed.Contains("selftest")) throw new Exception("list_hosts after unlocking: " + ecListed[..Math.Min(100, ecListed.Length)]);
+                }
+                finally { AppSettings.Current.AiAutoApproveReadOnly = ecSaved; }
+                // hosts.list: shared library hosts are the Team category's too (2026-11-28 review).
+                var ecSharedBefore = Addons.AddonHost.SharedHosts;
+                Addons.AddonHost.SharedHosts = () => new[] { new HostEntry { Name = "selftest-shared-host", Address = "192.0.2.77", SharedFrom = "selftest-library" } };
+                try
+                {
+                    if (!Addons.AddonHost.HostsFor(true).Any(h => h.Name == "selftest-shared-host") || Addons.AddonHost.HostsFor(false).Any(h => h.Name == "selftest-shared-host")) throw new Exception("hosts.list: shared hosts with / without library.read");
+                    if (Locks.Set("cat:team", "Team", Locks.Uac) != Locks.Result.Ok) throw new Exception("could not lock team");
+                    try { if (Addons.AddonHost.HostsFor(true).Any(h => h.Name == "selftest-shared-host")) throw new Exception("hosts.list gave shared hosts while Team is locked"); }
+                    finally { Locks.Remove("cat:team"); Locks.ResetForTest(); }
+                }
+                finally { Addons.AddonHost.SharedHosts = ecSharedBefore; }
+                Ok($"category locks on add-on routes (ADR-130): {routes.Count} routes and {Capabilities.All.Count} capabilities declare their lock categories; for each of {ecPairs} route/category pairs a lock refuses the route with -32001 and unlocking lets it through; app.call (list_hosts) is refused for add-ons and the local API while Hosts is locked, before any question; the AI's read auto-approve doesn't cover add-ons (asked, and a decline stops it); hosts.list leaves shared hosts out while Team is locked");
+            }
+            catch (Exception ex) { Fail("category locks on add-on routes (ADR-130)", ex); }
 
             var aHost = AppData.Current.Hosts.First(h => h.Name == "selftest-host");
             var inc = Incidents.IncidentStore.Create("selftest: add-on incident");
@@ -351,6 +543,63 @@ public static partial class SelfTest
                     if (!f2.Ok || fr2.GetProperty("run").ToString() != "-32003" || !approvals.Any(t => t.Contains("run a command"))) throw new Exception($"app.control: {f2.Text} · {string.Join(" | ", approvals)}");
                     if (!AuditLog.Read(DateTime.Now.ToString("yyyy-MM")).Any(x => x.Actor == "addon:com.example.selftest.full" && x.Action.Contains("run_command"))) throw new Exception("add-on app.call not audited");
                     Ok($"add-on full-control API over the encrypted bridge: app.capabilities lists {nMethods} bridge methods and {nTools} app capabilities with risk + permission; app.call runs any of them (a read with app.read; run_command refused without app.control, and with it reaches the user's approval, declined → -32003, nothing ran); hosts.add/update/remove each approved and validated; ui.open refuses unknown screens; every call audited as the add-on");
+
+                    // ADR-127 (2026-11 review, gap 2): ui.openHost asks once per add-on and host and remembers the answer.
+                    var ohWas = (Addons.AddonApi.HostOpenAsker, Addons.AddonApi.OpenHostView);
+                    var ohAsked = new List<string>(); var ohOpened = new List<string>(); var ohScript = new Queue<bool?>();
+                    Addons.AddonApi.HostOpenAsker = (_, oh, ov) => { ohAsked.Add(oh.Name + ":" + ov); return Task.FromResult(ohScript.Count > 0 ? ohScript.Dequeue() : null); };
+                    Addons.AddonApi.OpenHostView = (oh, ov) => { ohOpened.Add(oh.Name + ":" + ov); return true; };
+                    var oh1 = new HostEntry { Name = "selftest-openhost-1", Address = "192.0.2.71" };
+                    var oh2 = new HostEntry { Name = "selftest-openhost-2", Address = "192.0.2.72" };
+                    var oh3 = new HostEntry { Name = "selftest-openhost-3", Address = "192.0.2.73" };
+                    AppData.Current.Hosts.AddRange(new[] { oh1, oh2, oh3 });
+                    var ohMethod = Addons.AddonApi.Find("ui.openHost")!;
+                    async Task<string> OpenHostCall(HostEntry oh, string ov = "terminal")
+                    {
+                        try { await ohMethod.Run(fa, new System.Text.Json.Nodes.JsonObject { ["hostId"] = oh.Id, ["view"] = ov }, new Addons.AddonContext(), CancellationToken.None); return "ok"; }
+                        catch (Addons.AddonHost.AddonError e) { return e.Code.ToString(); }
+                    }
+                    int AskedFor(HostEntry oh) => ohAsked.Count(x => x.StartsWith(oh.Name + ":"));
+                    try
+                    {
+                        ohScript.Enqueue(null);
+                        if (await OpenHostCall(oh1) != "-32003" || Addons.HostOpenGrants.Answer(fa, oh1.Id) != null || ohOpened.Count != 0) throw new Exception("cancel must open nothing and store nothing");
+                        ohScript.Enqueue(true);
+                        if (await OpenHostCall(oh1) != "ok" || await OpenHostCall(oh1, "files") != "ok" || AskedFor(oh1) != 2 || ohOpened.Count != 2) throw new Exception("allow: " + string.Join(", ", ohAsked) + " / " + string.Join(", ", ohOpened));
+                        ohScript.Enqueue(false);
+                        if (await OpenHostCall(oh2) != "-32001" || await OpenHostCall(oh2) != "-32001" || AskedFor(oh2) != 1 || ohOpened.Any(x => x.StartsWith(oh2.Name))) throw new Exception("deny must be -32001 and remembered");
+                        if (!Addons.HostOpenGrants.Revoke(fa, oh1.Id)) throw new Exception("revoke");
+                        ohScript.Enqueue(true);
+                        if (await OpenHostCall(oh1) != "ok" || AskedFor(oh1) != 3) throw new Exception("a revoked answer must ask again");
+                        var askedBefore = ohAsked.Count;
+                        if (Locks.Set("host:" + oh3.Id, oh3.Display, Locks.Uac) != Locks.Result.Ok) throw new Exception("lock the host");
+                        try { if (await OpenHostCall(oh3) != "-32001") throw new Exception("a locked host was opened"); }
+                        finally { Locks.Remove("host:" + oh3.Id); }
+                        if (Locks.Set("cat:hosts", "Hosts", Locks.Uac) != Locks.Result.Ok) throw new Exception("lock the Hosts category");
+                        try { if (await OpenHostCall(oh1) != "-32001") throw new Exception("the Hosts category lock was ignored"); }
+                        finally { Locks.Remove("cat:hosts"); Locks.ResetForTest(); }
+                        if (ohAsked.Count != askedBefore) throw new Exception("a locked host or category reached the question");
+                        ohScript.Enqueue(true);
+                        if (await OpenHostCall(oh3) != "ok" || Addons.HostOpenGrants.Answer(fa, oh3.Id) != true) throw new Exception("third host");
+                        await Addons.AddonApi.Find("hosts.remove")!.Run(fa, new System.Text.Json.Nodes.JsonObject { ["hostId"] = oh3.Id }, new Addons.AddonContext(), CancellationToken.None);
+                        if (AppData.Current.FindHost(oh3.Id) != null || fa.HostOpenGrants.ContainsKey(oh3.Id)) throw new Exception("deleting the host kept its answer");
+                        var fb = Addons.AddonPackages.Install(Addons.AddonPackages.Inspect(Pack("1.0.0", new[] { "ui.control" }, id: "com.example.selftest.hostgrants")), new[] { "ui.control" });
+                        Addons.HostOpenGrants.Set(fb, oh1.Id, true);
+                        Addons.AddonPackages.Remove(fb);
+                        var fb2 = Addons.AddonPackages.Install(Addons.AddonPackages.Inspect(Pack("1.0.0", new[] { "ui.control" }, id: "com.example.selftest.hostgrants")), new[] { "ui.control" });
+                        try { if (fb2.HostOpenGrants.Count != 0) throw new Exception("an uninstalled add-on's answers came back"); }
+                        finally { Addons.AddonPackages.Remove(fb2); }
+                        var ohAudit = AuditLog.Read(DateTime.Now.ToString("yyyy-MM")).Where(x => x.Actor == "addon:com.example.selftest.full").Select(x => x.Action).ToList();
+                        if (!ohAudit.Any(x => x.Contains("host open allowed")) || !ohAudit.Any(x => x.Contains("host open denied")) || !ohAudit.Any(x => x.Contains("host open cancelled")) || !ohAudit.Any(x => x.Contains("opened a host view")))
+                            throw new Exception("ui.openHost answers not audited");
+                        Ok("ui.openHost (ADR-127): asked once per add-on and host; Allow opens now and later without asking, Deny is -32001 and remembered, Cancel opens nothing and remembers nothing; a different host asks on its own; Revoke asks again; a locked host or Hosts category is refused before any question; deleting the host and removing the add-on drop the answers; answers, opens and cancels are audited");
+                    }
+                    finally
+                    {
+                        (Addons.AddonApi.HostOpenAsker, Addons.AddonApi.OpenHostView) = ohWas;
+                        AppData.Current.Hosts.Remove(oh1); AppData.Current.Hosts.Remove(oh2); AppData.Current.Hosts.Remove(oh3);
+                        fa.HostOpenGrants.Clear();
+                    }
                 }
                 finally { Addons.AddonApi.Approver = approverWas; Addons.AddonPackages.Remove(fa); }
             }
@@ -375,8 +624,13 @@ public static partial class SelfTest
             if (a.Granted.Contains("notes.write") || a.Granted.Contains("hosts.read") || !a.Granted.Contains("incidents.write") || !a.Enabled || a.Manifest.Version != "1.1.0") throw new Exception("update grants: " + string.Join(",", a.Granted));
             a = Addons.AddonPackages.Install(Addons.AddonPackages.Inspect(Pack("1.2.0", perms1.Append("notes.write").Append("notes.read").ToArray())), new[] { "notes.read" });
             if (!a.Granted.Contains("notes.read") || a.Granted.Contains("notes.write")) throw new Exception("second update grants: " + string.Join(",", a.Granted));
+            // Same id from another publisher: not an update of what was trusted, so every permission is asked again.
+            var other = Addons.AddonPackages.Inspect(Pack("1.2.5", perms1.Append("notes.read").ToArray(), publisher: "Someone else"));
+            if (other.NewPermissions.Count != perms1.Length + 1) throw new Exception("another publisher's update kept grants: new " + string.Join(",", other.NewPermissions));
             if (Addons.AddonPackages.Inspect(Pack("1.0.0", perms1)).Refusal?.Contains("Downgrades") != true) throw new Exception("downgrade accepted");
             if (Addons.AddonPackages.Inspect(Pack("1.3.0", perms1, evilEntry: "../evil.ps1")).Refusal?.Contains("Unsafe path") != true) throw new Exception("zip slip accepted");
+            foreach (var twin in new[] { "TEST.ps1", "test.ps1. " })   // a second copy of the entry: approved one file, would install the other
+                if (Addons.AddonPackages.Inspect(Pack("1.3.1", perms1, evilEntry: twin)).Refusal?.Contains("same file twice") != true) throw new Exception("duplicate entry accepted: " + twin);
             if (Addons.AddonPackages.Inspect(Pack("1.4.0", perms1, permOverride: "vault.dump")).Refusal?.Contains("Unknown permission") != true) throw new Exception("unknown permission accepted");
             if (Directory.Exists(Path.Combine(Addons.AddonPackages.AddonsRoot, a.Id, "1.0.0"))) throw new Exception("old version folder left behind");
 
@@ -408,9 +662,37 @@ public static partial class SelfTest
             if (Directory.Exists(folder) || Addons.AddonPackages.Find("com.example.selftest") != null || Directory.Exists(Addons.AddonPackages.DataFolder("com.example.selftest"))) throw new Exception("remove");
             Incidents.IncidentStore.Delete(inc); Incidents.IncidentStore.EmptyTrash();
             Directory.Delete(work, true);
-            Ok($"add-on lifecycle: revoke → -32001 next call, disabled → refused, tampered file → blocked + disabled, updates keep grants and NEW permissions stay off (a revoked one can't be sneaked back), downgrade / zip-slip / unknown permission refused, old version folder removed; {sampleNote}; rendered addons.png; removed cleanly");
+            Ok($"add-on lifecycle: revoke → -32001 next call, disabled → refused, tampered file → blocked + disabled, updates keep grants (not from another publisher) and NEW permissions stay off (a revoked one can't be sneaked back), downgrade / zip-slip / duplicate entry / unknown permission refused, old version folder removed; {sampleNote}; rendered addons.png; removed cleanly");
         }
         catch (Exception ex) { Fail("add-ons", ex); }
+
+        // 2026-11-28 review: removing an add-on folder never follows a junction planted in it (its data folder is writable
+        // at Low): the target's read-only file keeps its attribute and its content; the folder, and a folder that is itself a
+        // junction, are removed as links.
+        var fdBase = SecureStore.DataDir.TrimEnd('\\') + "-folderdelete";
+        try
+        {
+            if (Directory.Exists(fdBase)) Directory.Delete(fdBase, true);
+            var fdTarget = Path.Combine(fdBase, "target"); var fdData = Path.Combine(fdBase, "data", "com.example");
+            Directory.CreateDirectory(fdTarget); Directory.CreateDirectory(fdData);
+            var fdKept = Path.Combine(fdTarget, "keep.txt"); File.WriteAllText(fdKept, "fd-keep-61"); File.SetAttributes(fdKept, FileAttributes.ReadOnly);
+            File.WriteAllText(Path.Combine(fdData, "own.txt"), "own"); File.SetAttributes(Path.Combine(fdData, "own.txt"), FileAttributes.ReadOnly);
+            void FdJunction(string link, string to)
+            {
+                using var fdMk = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), $"/d /c mklink /J \"{link}\" \"{to}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
+                fdMk.WaitForExit(10000);
+                if (!Directory.Exists(link) || (File.GetAttributes(link) & FileAttributes.ReparsePoint) == 0) throw new Exception("couldn't create the test junction");
+            }
+            FdJunction(Path.Combine(fdData, "link"), fdTarget);
+            if (!Addons.FolderDelete.TryDelete(fdData, "self-test folder delete") || Directory.Exists(fdData)) throw new Exception("the add-on folder (with its own read-only file and a junction) wasn't removed");
+            var fdTop = Path.Combine(fdBase, "toplink"); FdJunction(fdTop, fdTarget);
+            if (!Addons.FolderDelete.TryDelete(fdTop, "self-test folder delete") || Directory.Exists(fdTop)) throw new Exception("a folder that is a junction wasn't removed");
+            if (!File.Exists(fdKept) || File.ReadAllText(fdKept) != "fd-keep-61" || (File.GetAttributes(fdKept) & FileAttributes.ReadOnly) == 0) throw new Exception("the junction's target was changed (read-only cleared or file deleted)");
+            File.SetAttributes(fdKept, FileAttributes.Normal);
+            Ok("add-on folder delete (2026-11-28 review): a junction inside the folder, and a folder that is a junction, are removed as links; their target keeps its read-only file untouched");
+        }
+        catch (Exception ex) { Fail("add-on folder delete", ex); }
+        finally { try { foreach (var fdF in Directory.Exists(fdBase) ? Directory.GetFiles(fdBase, "*", SearchOption.AllDirectories) : []) File.SetAttributes(fdF, FileAttributes.Normal); if (Directory.Exists(fdBase)) Directory.Delete(fdBase, true); } catch { } }
 
         // ADR-013: embedded Remote Desktop — the REAL Windows RDP ActiveX in a tab, settings applied, password only in
         // memory, a refused connection reported cleanly through the event sink, pop-out/dock-back keeps the control.

@@ -303,6 +303,18 @@ internal static class AiOffTests
         }
         catch (Exception ex) { Fail("AI off: offline features", ex); }
 
+        // 4b. ADR-128: the AI Engineer's terminal_run is the only path that runs a command without a review. With AI off it
+        //     is not there at all, and the network rule (Dcx.Connectivity, not the AI module) still holds for every review.
+        try
+        {
+            var msg = await Capabilities.RunAsync("terminal_run", new System.Text.Json.Nodes.JsonObject(), new CapabilityContext((_, _, _) => Task.FromResult(false), "selftest"), CancellationToken.None)
+                .ContinueWith(t => t.IsFaulted ? t.Exception!.InnerException!.Message : "ran");
+            if (msg != "capability unavailable (AI off): terminal_run") throw new Exception("terminal_run with AI off: " + msg);
+            if (!DcxManager.Sessions.CommandRisk.Assess("curl https://example.com").Network || DcxManager.Sessions.CommandRisk.Assess("ls").Network) throw new Exception("network rule");
+            Ok("AI off (ADR-128): no auto-run path (terminal_run is unavailable); curl is still judged network-reaching, ls is not");
+        }
+        catch (Exception ex) { Fail("AI off: auto-run path", ex); }
+
         // 5. No AI engine process was started by this run. Only the app's own process tree counts: an Ollama or Foundry
         //    that the user (or its own tray app / updater) runs in the background is none of the app's business with AI
         //    off — the app ignores it completely (DarkCipher0x, 2026-10-20) — and must not fail the run.

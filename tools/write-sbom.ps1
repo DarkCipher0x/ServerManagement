@@ -16,7 +16,7 @@ Assert-PipelineRun $Version 'write-sbom'   # ADR-123: outside build.ps1 this tai
 # Licences of the direct dependencies (THIRD-PARTY-NOTICES.md); Microsoft's System.* / Microsoft.* packages are MIT
 # unless listed.
 $licences = @{
-    'SSH.NET' = 'MIT'; 'PdfPig' = 'Apache-2.0'; 'QRCoder' = 'MIT'; 'Microsoft.Web.WebView2' = 'LicenseRef-Microsoft-WebView2-SDK'
+    'SSH.NET' = 'MIT'; 'PdfPig' = 'Apache-2.0'; 'QRCoder' = 'MIT'; 'BouncyCastle.Cryptography' = 'MIT'; 'Microsoft.Web.WebView2' = 'LicenseRef-Microsoft-WebView2-SDK'
 }
 function LicenceOf([string]$name) {
     if ($licences.ContainsKey($name)) { return $licences[$name] }

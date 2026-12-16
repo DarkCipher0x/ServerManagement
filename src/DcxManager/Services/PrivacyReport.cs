@@ -84,6 +84,11 @@ public static class PrivacyReport
         var addons = s.Addons;
         list.Add(new("Add-ons", addons.Count == 0 ? "none installed" : $"{addons.Count(a => a.Enabled)} enabled of {addons.Count}", addons.Any(a => a.Enabled && a.Granted.Contains("credentials.request")) ? Level.Warn : addons.Count > 0 ? Level.Info : Level.Good,
             "Out of process, Low-integrity sandbox, only granted permissions, files verified before each run; nothing loads into the app."));
+        // ADR-126: the "no read up" label on the app's folders; a folder that couldn't be labelled is shown here, never silently.
+        var unlabelled = NoReadUp.Failures.ToArray();
+        list.Add(new("Add-on isolation", unlabelled.Length == 0 ? "app folders closed to add-ons (no read up)" : $"{unlabelled.Length} folder(s) NOT protected", unlabelled.Length == 0 ? Level.Good : Level.Warn,
+            unlabelled.Length == 0 ? "The vault, keyring, settings, logs and caches can't be read by Low-integrity add-ons. Add-ons still share your Windows account, can read each other's data, and don't run in an AppContainer."
+                : string.Join("; ", unlabelled.Take(3).Select(f => f.Value)) + ". Sandboxed add-ons may be able to read these folders."));
         if (Browser.PortalBrowser.Enabled || Browser.Portals.All.Count > 0)
             list.Add(new("Portal browser", Browser.PortalBrowser.Enabled ? $"ON — {Browser.Portals.All.Count} portal(s), {AppData.Current.WebPins.Count} pinned certificate(s)" : "off (Settings → Integrations)", Level.Info,
                 "Passwords and form autofill are never saved; SmartScreen look-ups are off; cookies live per environment profile in the WebView2 data folder (Windows DPAPI), not in the app's store; downloads ask first."));

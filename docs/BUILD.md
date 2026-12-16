@@ -14,7 +14,7 @@ Related chapters: [SOURCE.md](SOURCE.md) (what the code does), [TESTING.md](TEST
 | Tool | Version / how it is pinned | Needed for |
 |---|---|---|
 | Windows 10 1809+ or Windows 11, x64 | — | everything (the app targets `net10.0-windows10.0.19041.0`, minimum OS `10.0.17763.0`) |
-| **.NET 10 SDK** | **10.0.404** or a later 10.0.4xx patch, pinned by `global.json` (runtime 10.0.15, the 2026-11-10 security release; release-check refuses a bundled runtime below `release.json` minBundledRuntime). Installer: `dotnet-sdk-10.0.404-win-x64.exe` from Microsoft. .NET 10 is the LTS release, supported until November 2028 | `dotnet build` / `publish`, the guide tool, the WiX and MSIX tool restores |
+| **.NET 10 SDK** | **10.0.405** or a later 10.0.4xx patch, pinned by `global.json` (runtime 10.0.16, the 2026-12-08 security release; release-check refuses a bundled runtime below `release.json` minBundledRuntime). Installer: `dotnet-sdk-10.0.405-win-x64.exe` from Microsoft. .NET 10 is the LTS release, supported until November 2028 | `dotnet build` / `publish`, the guide tool, the WiX and MSIX tool restores |
 | **WebView2 Runtime** | evergreen (Windows 11 has it) | running the app and its self-test (terminals, viewers and web windows render in WebView2) |
 | **WiX Toolset 5** | `wix` **5.0.2** as a dotnet local tool in `.config\dotnet-tools.json` (`rollForward: false`); `build.ps1` adds the extension `WixToolset.UI.wixext/5.0.2` | the MSI |
 | **Microsoft Edge** | installed Edge (either Program Files folder) | printing the PDF guide headless (`tools\make-guide.ps1`) |
@@ -133,7 +133,7 @@ cd <repository>\src\DcxManager
 dotnet build -c Debug -nologo -v q          # expect 0 warnings
 $s = "<an empty scratch folder>"
 $exe = (Get-ChildItem -Recurse bin\Debug -Filter DcxServerManager.exe | Select-Object -First 1).FullName
-..\..\tools\run-selftest-watch.ps1 -Exe $exe -Scratch $s            # -Minutes 10 by default
+..\..\tools\run-selftest-watch.ps1 -Exe $exe -Scratch $s            # -Minutes 20 by default
 $t = [IO.File]::ReadAllLines("$s\selftest.txt", [Text.Encoding]::UTF8)
 ($t | ? { $_ -match '^ok' }).Count; $t | ? { $_ -match '^FAIL|failure' }
 ```
@@ -147,7 +147,7 @@ minutes (the 0.1.17 isolated run had 282 `ok` lines; the count grows with every 
 starts "self-test (AI off)"; the pass criteria are the same.
 
 ### What `tools\run-selftest-watch.ps1` does
-1. `param(-Exe, -Scratch, -Minutes = 10, -AiOff)`. A fresh store is a new install, where AI features start off: the
+1. `param(-Exe, -Scratch, -Minutes = 20, -AiOff)`. A fresh store is a new install, where AI features start off: the
    script sets `DCX_AI_FEATURES=1` for the normal run and `0` with `-AiOff`.
 2. Deletes the run's own sub-folders of the scratch folder (`selftest-data`, `selftest-data-logs`, `selftest-data-addons`,
    `moved-store`, `commander-test`, `shots`, `addon-pkg`) and the old `selftest.txt`.
@@ -193,7 +193,7 @@ back to inline packages and the report says "repo sample not found").
 
 ## 5. `build.ps1`, step by step
 
-Run from the root of a **fresh clone of the gateway origin** (the guards refuse anything else; docs\RELEASE-PIPELINE.md "Guards", ADR-123) in PowerShell 7: `pwsh .\build.ps1` (or `.\build.ps1` from a `pwsh` window; Windows PowerShell 5.1 is refused, ADR-122) (clear `DCX_DATA_DIR` first). It stops at the first
+Run from the root of a **fresh clone of the build origin** (release.json `buildOrigin`: the canonical repo on STREAM-PC) (the guards refuse anything else; docs\RELEASE-PIPELINE.md "Guards", ADR-123) in PowerShell 7: `pwsh .\build.ps1` (or `.\build.ps1` from a `pwsh` window; Windows PowerShell 5.1 is refused, ADR-122) (clear `DCX_DATA_DIR` first). It stops at the first
 error (`$ErrorActionPreference = 'Stop'`).
 
 0. **Version and guard.** Reads `<Version>` from the csproj. Refuses when `dist\<ver>\DarkCipherServerManagement-<ver>-x64.msi`
@@ -201,8 +201,8 @@ error (`$ErrorActionPreference = 'Stop'`).
 1. **Self-test gate.**
    - `dotnet build DarkCipher.ServerManagement.sln -c Debug`.
    - A throwaway folder `%TEMP%\dcx-selftest-<guid>` with `DCX_DATA_DIR=<it>\data`.
-   - Starts the Debug exe with `--selftest <tmp>\report.txt` and `DCX_AI_FEATURES=1`, and waits up to **10 minutes**
-     (it takes about 5); then the AI-off suite with `DCX_AI_FEATURES=0` against `<tmp>\data-ai-off` (`report-ai-off.txt`,
+   - Starts the Debug exe with `--selftest <tmp>\report.txt` and `DCX_AI_FEATURES=1`, and waits up to **20 minutes**
+     (it takes about 10.5 in 0.6.55); then the AI-off suite with `DCX_AI_FEATURES=0` against `<tmp>\data-ai-off` (`report-ai-off.txt`,
      up to 5 minutes). Both must pass.
    - Prints the report's first line. On a non-zero exit it prints the `FAIL` lines and stops: **nothing is packaged
      after a failing self-test**.

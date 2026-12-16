@@ -8,3 +8,10 @@ public interface ITlsPinned
     string LastSeenSha256 { get; }
     TlsDecision LastTls { get; }
 }
+
+/// <summary>A provider whose connection can trust a private root CA instead of Windows' roots (0.6.55, ADR-125: Automation
+/// Platform). The Infrastructure screen offers "Trust a private CA…" for it; the CA lives in
+/// <see cref="ProviderConfig.TlsCaPem"/>.</summary>
+public interface IPrivateCaTrust : ITlsPinned
+{
+}

@@ -20,7 +20,7 @@ public sealed class ReportAnalyst : IReportAnalyst
     public TimeSpan LastLatency => AiClient.LastLatency;
     public IReadOnlyList<ReportAction> Actions { get; } = new[]
     {
-        new ReportAction("⌁ Open in Claude Code", "Open in Claude Code (local)", "Claude Code on this PC, powered by your local Ollama model", ClaudeCode.OpenWithReport),
+        new ReportAction("⌁ Open in Claude Code", "Open in Claude Code", "Claude Code on this PC, using your AI engine: the Claude API when the engine is Anthropic, otherwise your local Ollama model", ClaudeCode.OpenWithReport),
     };
 
     public static readonly JsonObject Schema = (JsonObject)JsonNode.Parse("""

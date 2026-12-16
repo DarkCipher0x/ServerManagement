@@ -282,7 +282,7 @@ public static class ArchitectureTests
             finally { Assist.Register(assistant); }
             if (Assist.Current != assistant) throw new Exception("assistant not restored");
             // Step 3: the reports engine is offline code in Reports\; the AI pass is the registered analyst.
-            if (Reports.ReportAnalysis.Current is not Ai.ReportAnalyst analyst || analyst.BudgetChars != Ai.AiClient.PromptBudgetChars || analyst.Actions.Count != 1 || analyst.Actions[0].MenuLabel != "Open in Claude Code (local)")
+            if (Reports.ReportAnalysis.Current is not Ai.ReportAnalyst analyst || analyst.BudgetChars != Ai.AiClient.PromptBudgetChars || analyst.Actions.Count != 1 || analyst.Actions[0].MenuLabel != "Open in Claude Code")
                 throw new Exception("report analyst: " + (Reports.ReportAnalysis.Current?.GetType().Name ?? "none"));
             if (typeof(Reports.ReportEngine).Namespace != "DcxManager.Reports" || typeof(Reports.ReportEngine).GetMethod("AnalyzeAsync") != null) throw new Exception("ReportEngine still carries the AI pass");
             ok($"app modules (0.2.0 phase 4, step 1): the screens' \"✦ … with AI\" actions go through the registered assistant (Ai.AiAssistant, same availability as the AI's Files / Helper features); the 📷 menu's \"Analyse with AI\" and the Settings card's two \"Explain … with AI\" items are menu contributions; with no assistant registered Menus.AssistItem gives no item");
@@ -292,6 +292,50 @@ public static class ArchitectureTests
                "the AI Engineer sidebar item (open action + 4-item dock menu) and the AI operator (screen) render in the AI section and Navigate opens the screen as a singleton; the \"AI & models\" Settings category (after Cloud providers) and its 3 cards are contributions, rendered in Settings with their scopes");
         }
         catch (Exception ex) { fail("app modules", ex); }
+
+        // 4b. "Open in Claude Code" follows the AI engine: the Claude API runs real Claude Code without asking Ollama anything
+        // (it used to fail with "Ollama isn't reachable"); the Anthropic engine on a local address and every other engine use Ollama.
+        {
+            var s = AppSettings.Current;
+            var saved = (s.AiEnabled, s.AiEngine, s.AnthropicUrl, s.ClaudeCodeModel, s.OllamaUrl, s.OllamaTunnelHostId, s.AiFeatureClaudeCode, s.AiAllowCloud);
+            try
+            {
+                s.AiEnabled = true; s.AiFeatureClaudeCode = true; s.OllamaTunnelHostId = null; s.AiAllowCloud = true;
+                s.OllamaUrl = "http://127.0.0.1:1";   // nothing listens: a check that asks Ollama reports it unreachable
+                s.AiEngine = "anthropic"; s.AnthropicUrl = "https://api.anthropic.com"; s.ClaudeCodeModel = "qwen3-coder:30b";
+                if (!Ai.ClaudeCode.UsesClaudeApi) throw new Exception("Anthropic engine at the Claude API isn't treated as the Claude API");
+                if (Ai.ClaudeCode.Model != "") throw new Exception($"an Ollama model name was kept for the Claude API: '{Ai.ClaudeCode.Model}'");
+                var api = await Ai.ClaudeCode.DetectAsync();
+                if (!api.ClaudeApi || api.OllamaVersion != null || api.Endpoint != "https://api.anthropic.com" || (api.Problem ?? "").Contains("Ollama", StringComparison.Ordinal))
+                    throw new Exception($"Claude API check: api {api.ClaudeApi}, endpoint {api.Endpoint}, problem {api.Problem}");
+                s.AiAllowCloud = false;
+                var refused = await Ai.ClaudeCode.DetectAsync();
+                if (refused.ClaudePath != null && !(refused.Problem ?? "").Contains("internet AI providers are not allowed", StringComparison.Ordinal))
+                    throw new Exception("Claude API launch allowed with internet AI providers off: " + refused.Problem);
+                s.AiAllowCloud = true;
+                // 2026-11-28 review: a custom gateway gets Claude Code's own sign-in, so it must be https; the cmd line keeps a
+                // claude.exe path with spaces whole (/s /k "…") and drops cmd's special characters from the prompt.
+                s.AnthropicUrl = "http://gateway.example.test";
+                var plain = await Ai.ClaudeCode.DetectAsync();
+                if (plain.ClaudePath != null && !(plain.Problem ?? "").Contains("https://", StringComparison.Ordinal)) throw new Exception("Claude Code allowed against a plain-http gateway: " + plain.Problem);
+                if (Ai.ClaudeCode.IsHttps("http://gateway.example.test") || Ai.ClaudeCode.IsHttps("not a url") || !Ai.ClaudeCode.IsHttps("https://gateway.example.test/v1")) throw new Exception("https check");
+                s.AnthropicUrl = "https://api.anthropic.com";
+                var cmdLine = Ai.ClaudeCode.CmdArguments(@"C:\Users\A B\.local\bin\claude.exe", "sonnet", "fix \"this\" & go");
+                if (cmdLine != "/d /s /k \"\"C:\\Users\\A B\\.local\\bin\\claude.exe\" --model sonnet \"fix  this    go\"\"") throw new Exception("cmd line: " + cmdLine);
+                if (Ai.ClaudeCode.CmdArguments(@"C:\%TEMP%\claude.exe", "", null) != null || Ai.ClaudeCode.CmdArguments(@"C:\x\claude.exe", "a&b", null) != null) throw new Exception("a path or model with cmd characters was accepted");
+                s.ClaudeCodeModel = "sonnet";
+                if (Ai.ClaudeCode.Model != "sonnet") throw new Exception("a Claude model alias was dropped");
+                s.AnthropicUrl = "http://localhost:11434";
+                if (Ai.ClaudeCode.UsesClaudeApi) throw new Exception("Anthropic engine pointed at local Ollama was treated as the Claude API");
+                s.AiEngine = "ollama-gpu"; s.AnthropicUrl = "https://api.anthropic.com"; s.ClaudeCodeModel = "";
+                var local = await Ai.ClaudeCode.DetectAsync();
+                if (local.ClaudeApi || local.Endpoint != local.OllamaUrl) throw new Exception($"Ollama engine: api {local.ClaudeApi}, endpoint {local.Endpoint}");
+                if (local.ClaudePath != null && !(local.Problem ?? "").Contains("Ollama isn't reachable", StringComparison.Ordinal)) throw new Exception("Ollama engine didn't check Ollama: " + local.Problem);
+                ok("Claude Code launcher follows the AI engine: the Claude API runs real Claude Code (no Ollama check, Ollama model names dropped, Claude aliases kept, refused while internet AI providers are off or against a plain-http gateway; a claude.exe path with spaces stays whole on the cmd line); the Anthropic engine on a local address and other engines use Ollama");
+            }
+            catch (Exception ex) { fail("Claude Code launcher engine", ex); }
+            finally { (s.AiEnabled, s.AiEngine, s.AnthropicUrl, s.ClaudeCodeModel, s.OllamaUrl, s.OllamaTunnelHostId, s.AiFeatureClaudeCode, s.AiAllowCloud) = saved; }
+        }
 
         // 5. The projects (0.2.0 phase 6): each assembly references only the projects below it (arrows down), nothing but the
         // app references the AI, and the embedded files keep their names in the assembly that reads them. Checked on the

@@ -749,7 +749,7 @@ public partial class HostsView : UserControl, IDisposable
     {
         foreach (var h in hosts.ToList())
         {
-            AppData.Current.Hosts.Remove(h); Locks.Forget("host:" + h.Id);
+            AppData.Current.Hosts.Remove(h); Locks.Forget("host:" + h.Id); Addons.HostOpenGrants.ForgetHost(h.Id);
             SshPool.Drop(h.Id);
             foreach (var other in AppData.Current.Hosts.Where(o => o.JumpHostId == h.Id)) other.JumpHostId = null;
             AuditLog.Write("you", h.Display, audit);

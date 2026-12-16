@@ -35,10 +35,11 @@ public static class OperatorCapabilities
         return h;
     }
 
-    /// <summary>Reads ask unless auto-approve is on; everything else asks.</summary>
+    /// <summary>Reads ask unless auto-approve is on; everything else asks. Auto-approve is the AI Engineer's setting: an
+    /// add-on or the local API reading files and logs on a server (as root for logs) always asks.</summary>
     private static async Task<bool> GateAsync(CapabilityContext ctx, bool readOnly, string title, string detail, HostEntry? host = null)
     {
-        if (readOnly && AppSettings.Current.AiAutoApproveReadOnly) return true;
+        if (readOnly && ctx.Actor == "ai" && AppSettings.Current.AiAutoApproveReadOnly) return true;
         return await ctx.Approve(title, detail, host);
     }
 

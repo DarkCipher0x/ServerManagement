@@ -441,7 +441,7 @@ public sealed partial class LibraryClient
         {
             ItemFile? f;
             try { f = ShareIo.Read<ItemFile>(path); } catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException) { rejected++; continue; }
-            if (f == null || f.LibraryId != Id || f.Cid != cid || f.Item.Length != 32) { rejected++; continue; }
+            if (f == null || f.LibraryId != Id || f.Cid != cid || !IsId(f.Item)) { rejected++; continue; }
             if (SignerKey(f, roster) is not { } pub || !LibraryCrypto.Verify(pub, f.Canonical(), f.Sig)) { rejected++; continue; }
             if (Decrypt(f) is not { } payload) { rejected++; continue; }
             var list = revs.TryGetValue(f.Item, out var l) ? l : revs[f.Item] = new();
@@ -520,8 +520,13 @@ public sealed partial class LibraryClient
         if (State.Items.TryGetValue(f.Item, out var c)) c.Pending = true;
     }
 
+    /// <summary>Item and collection ids are 32 lower-case hex characters. They become file names, and a signed file from
+    /// another member could otherwise carry "..\\" or a drive path (seen in the 2026-11 review).</summary>
+    private static bool IsId(string s) => s.Length == 32 && s.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+
     private void Publish(ItemFile f)
     {
+        if (!IsId(f.Item) || !IsId(f.Cid)) throw new InvalidDataException("not a library item id");
         var dir = P("collections", f.Cid, "items");
         var path = Path.Combine(dir, f.FileName);
         if (!File.Exists(path)) ShareIo.Write(path, f);
@@ -529,7 +534,7 @@ public sealed partial class LibraryClient
         foreach (var b in f.Base)
         {
             var parts = b.Split('.', 2);
-            if (parts.Length == 2 && int.TryParse(parts[0], out _))
+            if (parts.Length == 2 && int.TryParse(parts[0], out _) && System.Text.RegularExpressions.Regex.IsMatch(parts[1], "^[0-9A-Fa-f]{1,64}$"))
                 try { File.Delete(Path.Combine(dir, $"{f.Item}.{parts[0]}.{(parts[1].Length >= 8 ? parts[1][..8] : parts[1])}.dcxi")); } catch (IOException) { }
         }
         if (State.Items.TryGetValue(f.Item, out var c)) c.Pending = false;

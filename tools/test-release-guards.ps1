@@ -20,7 +20,10 @@ function Invoke-Pwsh([string]$Command, [hashtable]$Env = @{}) {
     $saved = @{}
     foreach ($k in $Env.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $Env[$k]) }
     $pipelineRun = $env:DCX_PIPELINE_RUN; $env:DCX_PIPELINE_RUN = $null
-    try { $out = (& pwsh -NoProfile -NonInteractive -Command $Command 2>&1 | ForEach-Object { "$_" }) -join "`n"; $code = $LASTEXITCODE }
+    # A thrown error is printed as one plain line: pwsh's own error view adds colour codes and wraps a long message
+    # across lines (at the console width), and then a guard that did fire wouldn't match its pattern.
+    $wrapped = "`$PSStyle.OutputRendering = 'PlainText'; try { $Command } catch { [Console]::Out.WriteLine('ERROR: ' + (`$_.Exception.Message -replace '\s+', ' ')); exit 1 }"
+    try { $out = (& pwsh -NoProfile -NonInteractive -Command $wrapped 2>&1 | ForEach-Object { "$_" }) -join "`n"; $code = $LASTEXITCODE }
     finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }; $env:DCX_PIPELINE_RUN = $pipelineRun }
     @{ Code = $code; Out = $out }
 }
@@ -165,7 +168,7 @@ try {
     Expect-Fail 'clean-clone' 'a modified tracked file' (Invoke-Pwsh ". '$fresh\tools\release-common.ps1'; Assert-CleanCheckout") 'clean-clone guard: .*modified or untracked'
     & $git -C $fresh checkout -q -- README.md
     & $git -C $fresh -c user.name=guardtest -c user.email=guardtest@example.invalid commit -q --allow-empty -m 'guard test: local only'
-    Expect-Fail 'clean-clone' 'HEAD is a commit the gateway origin does not have' (Invoke-Pwsh ". '$fresh\tools\release-common.ps1'; Assert-CleanCheckout") 'clean-clone guard: HEAD .* is not on the gateway remote'
+    Expect-Fail 'clean-clone' 'HEAD is a commit the gateway origin does not have' (Invoke-Pwsh ". '$fresh\tools\release-common.ps1'; Assert-CleanCheckout") 'clean-clone guard: HEAD .* is not on the build origin remote'
 
     # 5a. Pre-flight (0.6.53): a stale lock file stops the build before the version is spent (the 0.6.52 NU1004).
     $lock = Join-Path $fresh 'src\DcxManager\packages.lock.json'

@@ -34,12 +34,15 @@ public static class VpnFiles
 {
     public static string Dir => Path.Combine(AppInfo.CacheDir, "vpn");
 
-    public static string Write(string name, string ext, string text)
+    public static string Write(string name, string ext, string text) => WriteIn(Dir, name, ext, text);
+
+    /// <summary><see cref="Write"/> into another folder (the self-test uses a scratch one).</summary>
+    internal static string WriteIn(string dir, string name, string ext, string text)
     {
-        Directory.CreateDirectory(Dir);
+        Directory.CreateDirectory(dir);
         try
         {
-            var di = new DirectoryInfo(Dir);
+            var di = new DirectoryInfo(dir);
             var acl = new DirectorySecurity();
             acl.SetAccessRuleProtection(true, false);
             acl.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
@@ -48,7 +51,11 @@ public static class VpnFiles
             di.SetAccessControl(acl);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidOperationException) { Log.Write("vpn folder ACL", ex); }
-        var path = Path.Combine(Dir, SafeName(name) + ext);
+        // ADR-126: the folder can be new in this session (the first tunnel), after the start-up labelling pass: label it
+        // here, before a key is written, so a sandboxed add-on (Low integrity, same user, so the DACL lets it in) can't
+        // read it. No Windows file encryption: the VPN engines may read the file as another account.
+        NoReadUp.Apply(dir);
+        var path = Path.Combine(dir, SafeName(name) + ext);
         File.WriteAllText(path, text, new UTF8Encoding(false));
         return path;
     }
@@ -222,7 +229,10 @@ public sealed class OpenVpnEngine : IVpnEngine
         catch { await DownAsync(p, CancellationToken.None); throw; }
     }
 
-    private static string Esc(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    // A line break would end the management command and start another, so a value can't carry one.
+    private static string Esc(string s) => s.IndexOfAny(['\r', '\n', '\0']) >= 0
+        ? throw new InvalidOperationException("OpenVPN: a vault value for this tunnel contains a line break, which the management channel can't carry")
+        : s.Replace("\\", "\\\\").Replace("\"", "\\\"");
 
     public async Task DownAsync(VpnProfile p, CancellationToken ct)
     {

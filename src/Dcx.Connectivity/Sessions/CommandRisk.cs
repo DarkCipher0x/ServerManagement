@@ -11,6 +11,9 @@ public sealed record RiskAssessment(RiskLevel Level, IReadOnlyList<string> Reaso
     /// <summary>Keeps running until stopped (tail -f, ping without a count, watch…): never run automatically (ADR-034).</summary>
     public bool Endless { get; init; }
 
+    /// <summary>Can reach the network (ADR-128): never read-only and never run automatically, on any target.</summary>
+    public bool Network { get; init; }
+
     public string Label => Level switch
     {
         RiskLevel.ReadOnly => "read-only",
@@ -114,7 +117,8 @@ public static class CommandRisk
         (R(@"\bdocker\s+(?!(ps|images|logs|inspect|stats|top|version|info|port|diff|history|network\s+ls|volume\s+ls|compose\s+(ps|logs|config))\b)\S"), "docker beyond read-only subcommands"),
         (R(@"\bkubectl\s+(?!(get|describe|logs|top|version|cluster-info|explain|api-resources|config\s+view|auth\s+can-i)\b)\S"), "kubectl beyond read-only subcommands"),
         (R(@"\bgit\s+(?!(status|log|diff|show|branch(\s|$)|remote\s+-v|rev-parse|blame|ls-files|describe|tag(\s|$))\b)\S"), "git beyond read-only subcommands"),
-        (R(@"\b(curl|wget)\b.*\s(-X\s*(POST|PUT|DELETE|PATCH)|--data|-d\s|-o\s|-O\b|--output|--upload-file|-T\s)"), "curl/wget that sends data or writes files"),
+        (R(@"\b(curl|wget)\b.*\s(-X\s*(POST|PUT|DELETE|PATCH)|--data|-d|-o|-O|--output|--upload-file|-T|-F|--form|--json|-K|--config|--post-data|--post-file|-[a-zA-Z]*[dFoOTK])"), "curl/wget that sends data or writes files"),
+        (R(@"\brpm\b.*(--eval|\s-E\b)"), "rpm that evaluates a macro (macros can run commands)"),
         (R(@"\b(apt|dnf|yum)\s+(?!(list|search|show|info|policy|history|check-update|repolist)\b)\S"), "a package manager beyond read-only subcommands"),
         (R(@"\b(virsh|qm|pct)\s+(?!(list|status|config|dominfo|domstate|pending|snapshot-list|listsnapshot)\b)\S"), "hypervisor CLI beyond read-only subcommands"),
         (R(@"\b(zfs|zpool)\s+(?!(list|get|status|iostat|history)\b)\S"), "zfs beyond read-only subcommands"),
@@ -125,6 +129,18 @@ public static class CommandRisk
         (R(@"\bsed\b.*(['""\s;{/]w\s+\S|\s-[a-z]*i)"), "sed that writes a file"),
         (R(@"\b(awk|gawk)\b.*\bsystem\s*\("), "awk that runs commands"),
         (R(@"(\)|\$[\w:]+)\s*\.\s*(?!(ToString|ToUpper|ToLower|ToUpperInvariant|ToLowerInvariant|Trim|TrimStart|TrimEnd|Split|Replace|Substring|Contains|StartsWith|EndsWith|IndexOf|GetType|Equals|PadLeft|PadRight|Count|ToShortDateString|ToLongDateString)\s*\()[A-Za-z_]\w*\s*\("),"calls a method on an object, e.g. (Get-WmiObject …).Delete() (it may change something)"),
+    };
+
+    /// <summary>Shapes that run another program even when every simple command looks read-only (found in the 2026-11
+    /// review): a lone '&amp;' starts a second command, process substitution and /dev/tcp open programs or connections,
+    /// GNU sed's e command and e flag run a shell, PowerShell's iex runs text as code.</summary>
+    private static readonly (Regex Rx, string Why)[] HiddenRunners =
+    {
+        (R(@"(?<![&>|])&(?![&>])"), "a lone & runs a second command (or the PowerShell call operator)"),
+        (R(@"[<>]\("), "process substitution runs a command"),
+        (R(@"/dev/(tcp|udp)/"), "opens a network connection through /dev/tcp"),
+        (R(@"\bsed\b.*(['""\s;{}\d/$]e(\s|['"";}]|$)|/[a-z]*e[a-z]*['""\s;]|\s--expression\b.*\be\b)"), "sed with its e command or flag (runs a shell)"),
+        (R(@"\b(iex|Invoke-Expression|icm|Invoke-Command|irm|iwr|Start-Process|saps)\b"), "runs text or a program as code (iex / Invoke-Expression / Start-Process)"),
     };
 
     /// <summary>"powershell -Command "…"" (or pwsh -c) with only harmless switches: the inner command is what runs, so it
@@ -153,6 +169,99 @@ public static class CommandRisk
 
     private static readonly Regex Interactive = R(@"(^|[;&|]\s*)(sudo\s+)?(vi|vim|nvim|nano|emacs|less|more|top|htop|watch|tmux|screen|mc|ssh(?!-)|mysql|psql|python3?|node|irb|ftp|telnet|crontab\s+-e|visudo|passwd)(\s|$)");
 
+    // ---- ADR-128: a command that can reach the network is never read-only ----------------------------------------------
+    // A read-only GET can still carry data out (curl http://x/?d=..., dig <data>.x, ping -p): with "Auto-run read-only
+    // commands" on, that was an exfiltration path (2026-11 review, gap 3). Anything matched here is reviewed on every target.
+
+    /// <summary>Programs that reach the network whatever their arguments (the first word of a part, matched without
+    /// case, without ".exe" and without its folder).</summary>
+    private static readonly HashSet<string> NetworkFirst = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "curl", "wget", "Invoke-WebRequest", "iwr", "Invoke-RestMethod", "irm", "Start-BitsTransfer", "bitsadmin", "aria2c",
+        "nc", "ncat", "netcat", "socat", "ssh", "scp", "sftp", "rsync", "ftp", "tftp", "lftp", "telnet", "smbclient", "ssh-keyscan",
+        "ping", "ping6", "fping", "arping", "traceroute", "traceroute6", "tracert", "tracepath", "mtr", "pathping", "nmap",
+        "nslookup", "dig", "host", "drill", "whois", "Resolve-DnsName", "Test-Connection", "Test-NetConnection", "tnc", "ldapsearch",
+        "Enter-PSSession", "New-PSSession", "New-CimSession", "Invoke-Command", "icm", "kubectl", "helm", "oc", "ceph", "http", "xh",
+    };
+
+    private const string RemoteHostFlag = @"\s(-H|--host)(\s|=)";   // systemctl and friends over SSH
+
+    /// <summary>Programs that reach the network only with some arguments (matched on the whole part).</summary>
+    private static readonly Dictionary<string, Regex> NetworkIf = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["git"] = R(@"\s(clone|fetch|pull|push|ls-remote|submodule|remote\s+(update|show|prune|set-head))\b|\sarchive\s.*--remote\b"),
+        ["certutil"] = R(@"\s[-/](urlcache|verifyctl|syncwithwu|ping|url)\b|(https?|ftp|ldap)://"),
+        ["openssl"] = R(@"\s(s_client|s_time|ocsp)\b|\s-connect\b"),
+        ["docker"] = R(@"\s(-H|--host|--context|-c)(\s|=)|\s(pull|push|login|logout|search|context)\b|\bDOCKER_HOST="),
+        ["podman"] = R(@"\s(--remote|-r|--url|--connection|-c)(\s|=|$)|\s(pull|push|login|search)\b|\bCONTAINER_HOST="),
+        ["virsh"] = R(@"\s(-c|--connect)(\s|=)"),
+        ["systemctl"] = R(RemoteHostFlag), ["timedatectl"] = R(RemoteHostFlag), ["hostnamectl"] = R(RemoteHostFlag),
+        ["localectl"] = R(RemoteHostFlag), ["loginctl"] = R(RemoteHostFlag),
+        ["getent"] = R(@"\s(hosts|ahosts|ahostsv4|ahostsv6|networks)\b"),
+        ["dnf"] = R(@"^(?!.*\s(-C|--cacheonly)\b)"),   // every dnf / yum subcommand may refresh repository metadata
+        ["yum"] = R(@"^(?!.*\s(-C|--cacheonly)\b)"),
+        ["net"] = R(@"\s(use|view|time|session)\b"),
+        ["mount"] = R(@"\s-t\s+(nfs\d?|cifs|smb3?|sshfs|fuse\.sshfs)\b|\s//\S|\s\S+:/"),
+    };
+
+    /// <summary>Shapes that reach the network wherever they appear.</summary>
+    private static readonly (Regex Rx, string Why)[] NetworkAnywhere =
+    {
+        (R(@"/dev/(tcp|udp)/"), "opens a connection through /dev/tcp or /dev/udp"),
+        (R(@"\b(System\.)?Net\.(WebClient|WebRequest|HttpWebRequest|FtpWebRequest|Sockets|Http|Dns|Mail|NetworkInformation)\b|\b(HttpClient|WebClient|TcpClient|UdpClient)\b"), "uses .NET network classes"),
+        (R(@"\s-(ComputerName|Cn|CimSession|PSSession|Session|HostName|ConnectionUri|Uri)\b"), "a PowerShell parameter that targets another machine or a URL"),
+        (R(@"\b(Connect-WSMan|Invoke-WSManAction|Get-WSManInstance)\b"), "remote management over WS-Man"),
+        (R(@"(^|[\s'""(=,])\\\\(?![?.]\\)[^\\\s'""]+\\"), @"a UNC path (\\server\share)"),
+        (R(@"\b(sshfs|mount\.(nfs4?|cifs|smb3))\b"), "mounts a network share"),
+    };
+
+    /// <summary>Scripts run inside the command (sh -c, powershell -Command, cmd /c, $( ) and backticks): judged too.</summary>
+    private static readonly Regex[] InnerScripts =
+    {
+        R(@"\b(?:ba|z|k|da|a)?sh(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\s+(?<q>['""])(?<in>.*?)\k<q>"),
+        R(@"\b(?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+(?:\s+[^-\s]\S*)?\s+)*?-(?:c|Command)\s+(?<q>['""])(?<in>.*?)\k<q>"),
+        R(@"\b(?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+(?:\s+[^-\s]\S*)?\s+)*?-(?:c|Command)\s+(?<in>[^'""\s].*)$"),
+        R(@"\bcmd(?:\.exe)?\s+(?:/\w\s+)*?/[ck]\s+(?<in>.+)$"),
+        R(@"\$\((?<in>[^()]*)\)"),
+        R(@"`(?<in>[^`]+)`"),
+    };
+
+    /// <summary>Why <paramref name="text"/> can reach the network, or null (ADR-128). Errs towards "yes": a regex
+    /// timeout or scripts nested too deeply count as reaching it.</summary>
+    public static string? NetworkReach(string text) => NetworkReach(text, 0);
+
+    private static string? NetworkReach(string text, int depth)
+    {
+        if (depth > 4) return "scripts nested too deeply to judge";
+        foreach (var (rx, why) in NetworkAnywhere) if (Safe(rx, text)) return why;
+        foreach (var part in Parts(text))
+        {
+            var p = Regex.Replace(part, @"^[&.]\s+", "");   // the PowerShell call / dot-source operator
+            var name = ProgramName(FirstWord(p));
+            if (name.Length == 0) continue;
+            if (NetworkFirst.Contains(name)) return name + " reaches the network";
+            if (NetworkIf.TryGetValue(name, out var rx) && Safe(rx, p)) return name + " with these arguments reaches the network";
+        }
+        foreach (var rx in InnerScripts)
+        {
+            List<string> inner;
+            try { inner = rx.Matches(text).Select(m => m.Groups["in"].Value).ToList(); }
+            catch (RegexMatchTimeoutException) { return "too complex to judge"; }
+            foreach (var s in inner)
+                if (s.Trim().Length > 0 && NetworkReach(s, depth + 1) is { } why) return why;
+        }
+        return null;
+    }
+
+    /// <summary>A program name without quotes, folder or ".exe" (C:\Windows\System32\curl.exe and /usr/bin/curl are curl).</summary>
+    private static string ProgramName(string word)
+    {
+        var w = word.Trim('"', '\'', '(', ')', '{', '}', '`');
+        var slash = Math.Max(Math.Max(w.LastIndexOf('/'), w.LastIndexOf('\\')), w.LastIndexOf(':'));   // folders and a drive prefix
+        if (slash >= 0) w = w[(slash + 1)..];
+        return w.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? w[..^4] : w;
+    }
+
     public static RiskAssessment Assess(string command)
     {
         var text = command.Replace("\r\n", "\n").Trim();
@@ -176,6 +285,19 @@ public static class CommandRisk
             if (first.Length > 0 && !ReadOnlyFirst.Contains(first)) Bump(RiskLevel.Change, $"“{first}” is not on the read-only list");
         }
         if (text.Contains("`") || text.Contains("$(")) Bump(RiskLevel.Change, "contains command substitution (judge what it runs)");
+        foreach (var (rx, why) in HiddenRunners) if (Safe(rx, text)) Bump(RiskLevel.Change, why);
+        // ADR-128: anything that can reach the network is reviewed on every target (never auto-run, whatever the setting).
+        var network = NetworkReach(text);
+        if (network != null) Bump(RiskLevel.Change, "can reach the network (" + network + "): always reviewed");
+        // Direction overrides, zero-width characters and stray control characters make the text shown for approval differ
+        // from what runs (Trojan Source): never auto-run, and say so in the review.
+        if (text.Any(c => char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format || char.IsControl(c) && c is not ('\n' or '\t')))
+            Bump(RiskLevel.Sensitive, "contains invisible or direction-changing characters: what you see may not be what runs");
+        // A PowerShell cmdlet's argument in ( ) is run first: "Get-Item (calc.exe)" starts calc. Judge what's inside.
+        foreach (var part in Parts(text))
+            if (Regex.IsMatch(FirstWord(part), @"^[A-Za-z]+-[A-Za-z]+$"))
+                foreach (Match m in Regex.Matches(part, @"\(\s*&?\s*([A-Za-z][\w.\-]*)"))
+                    if (!ReadOnlyFirst.Contains(m.Groups[1].Value)) Bump(RiskLevel.Change, $"runs “{m.Groups[1].Value}” in a sub-expression");
         bool multi = text.Contains('\n');
         if (multi) reasons.Add("multi-line script: review the whole block");
         bool interactive = Safe(Interactive, text);
@@ -183,7 +305,7 @@ public static class CommandRisk
         bool endless = Safe(EndlessRx, text);
         if (endless) reasons.Add("keeps running until stopped (follow / watch / ping without a count)");
         if (reasons.Count == 0) reasons.Add("only reads information");
-        return new RiskAssessment(level, reasons, interactive, multi) { Endless = endless };
+        return new RiskAssessment(level, reasons, interactive, multi) { Endless = endless, Network = network != null };
     }
 
     private static bool Safe(Regex rx, string s) { try { return rx.IsMatch(s); } catch (RegexMatchTimeoutException) { return true; } }   // a timeout counts as a match: be cautious

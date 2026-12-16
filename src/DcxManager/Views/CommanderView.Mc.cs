@@ -276,7 +276,9 @@ public sealed partial class CommanderView
     {
         if (_active.Current is not { IsParent: false } it) return;
         var v = fullPath ? it.FullPath : it.Name;
-        var q = _active.Ref.Host != null ? RemoteExec.Quote(v) : v.Contains(' ') ? "\"" + v + "\"" : v;
+        // 2026-12 sweep: on this PC the line runs in PowerShell, where a bare or double-quoted name expands $(...) and splits
+        // at ";" (a file named "a$(calc).txt" ran calc): single-quoted for PowerShell instead.
+        var q = _active.Ref.Host != null ? RemoteExec.Quote(v) : Services.SnippetVariables.PowerShellQuoted(v);
         _cmd.Text = (_cmd.Text.Length > 0 && !_cmd.Text.EndsWith(' ') ? _cmd.Text + " " : _cmd.Text) + q + " ";
         _cmd.Focus(); _cmd.CaretIndex = _cmd.Text.Length;
     }
@@ -353,7 +355,7 @@ public sealed partial class CommanderView
     private void RunUserCommand(UserMenuEntry u)
     {
         var p = _active; var o = Other(p);
-        var cmd = McTools.Expand(u.Command, p.Path, p.Current is { IsParent: false } c ? c : null, p.Marked, o.Path, o.Current is { IsParent: false } oc ? oc : null, out var why);
+        var cmd = McTools.Expand(u.Command, p.Path, p.Current is { IsParent: false } c ? c : null, p.Marked, o.Path, o.Current is { IsParent: false } oc ? oc : null, out var why, powerShell: p.Ref.Host == null);
         if (cmd == null) { Dialogs.Info(u.Title, "Can't run it here: " + why + "."); return; }
         if (!Envs.Confirm(p.Ref.Host, u.Title, $"Run on {p.Ref.Title} in {p.Path}:\n\n{cmd}", "Run in a terminal", danger: false)) return;
         Launch(p, cmd);

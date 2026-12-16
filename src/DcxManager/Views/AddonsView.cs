@@ -410,6 +410,23 @@ public sealed class AddonsView : UserControl, IDisposable
             _detail.Children.Add(cb);
         }
 
+        // ADR-127: the remembered ui.openHost answers; revoking one brings the question back on the next call.
+        var hostAnswers = Addons.HostOpenGrants.Answers(a);
+        if (hostAnswers.Count > 0 || a.Manifest.Permissions.Contains("ui.control"))
+        {
+            _detail.Children.Add(new TextBlock { Text = "HOSTS IT MAY OPEN (asked once per host)", Style = (Style)FindResource("Label"), Margin = new Thickness(0, 10, 0, 4) });
+            if (hostAnswers.Count == 0) _detail.Children.Add(new TextBlock { Text = "none answered yet" });
+            foreach (var (hostId, hostName, allowed) in hostAnswers)
+            {
+                var hostRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
+                var revoke = new Button { Content = "Revoke", Style = (Style)FindResource("SmallButton"), Margin = new Thickness(0, 0, 8, 0), ToolTip = "Forget this answer: the add-on is asked again next time" };
+                revoke.Click += (_, _) => { Addons.HostOpenGrants.Revoke(a, hostId); Show(a); };
+                hostRow.Children.Add(revoke);
+                hostRow.Children.Add(new TextBlock { Text = $"{hostName}: {(allowed ? "allowed" : "denied")}", VerticalAlignment = VerticalAlignment.Center });
+                _detail.Children.Add(hostRow);
+            }
+        }
+
         _detail.Children.Add(new TextBlock { Text = "COMMANDS", Style = (Style)FindResource("Label"), Margin = new Thickness(0, 10, 0, 4) });
         foreach (var c in a.Manifest.Commands)
         {

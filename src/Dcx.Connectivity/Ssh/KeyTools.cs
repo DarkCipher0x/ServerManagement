@@ -118,6 +118,9 @@ public static class KeyTools
     {
         if (string.IsNullOrWhiteSpace(key.PublicKey)) Describe(key);
         var pub = key.PublicKey.Trim();
+        // One key, one line: a stored public key with a second line (a shared-library or restored credential) would
+        // install an extra key nobody chose.
+        if (pub.Length == 0 || pub.IndexOfAny(['\r', '\n', '\0']) >= 0) throw new InvalidOperationException("The credential's public key isn't a single line. Open the key in Credentials to re-read it from the private key.");
         var script =
             "umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys && " +
             $"(grep -qxF {RemoteExec.Quote(pub)} ~/.ssh/authorized_keys || echo {RemoteExec.Quote(pub)} >> ~/.ssh/authorized_keys) && echo installed";

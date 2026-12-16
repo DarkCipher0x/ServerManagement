@@ -90,7 +90,9 @@ public static class Log
         var path = Path.Combine(Dir, $"errors-{DateTime.Now:yyyy-MM-dd}.log");
         try
         {
-            Directory.CreateDirectory(Dir);
+            // ADR-126: a logs folder made after the start-up labelling pass is labelled when it is made (a failure to label
+            // logs again through here, but the folder exists by then, so it doesn't recurse).
+            if (!Directory.Exists(Dir)) { Directory.CreateDirectory(Dir); NoReadUp.Apply(Dir); }
             // Secret-looking values (keys, passwords, tokens, credentials in URLs) are masked first, sealed or not (0.2.0
             // audit: an exception message can carry a request URL with a token, and entries before unlocking are in clear).
             var entry = Redaction.Mask($"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] {where}: {ex}");

@@ -30,6 +30,10 @@ public static class NmapRunner
         var exe = Find() ?? throw new InvalidOperationException("Nmap isn't installed (nmap.org). The built-in scanner works without it.");
         Services.Restrictions.Demand("network.scan", "you");   // 0.5.1: Group Policy can turn scanning off
         if (hosts.Count > 0) Services.Offline.EnforceStatic(hosts[0], "an Nmap scan");
+        // 2026-12 sweep: every target is checked, not only the first (Nmap was handed the rest unchecked in offline mode).
+        var allowed = await Services.Offline.AllowedTargetsAsync(hosts, "an Nmap scan", ct);
+        if (allowed.Count == 0) throw new InvalidOperationException("Offline mode refused every target of this scan.");
+        hosts = allowed;
         var psi = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var a in new[] { "-sT", "-Pn", "--open", "-T4", "-oX", "-", "-p", Compact(ports) }) psi.ArgumentList.Add(a);
         if (versions) psi.ArgumentList.Add("-sV");

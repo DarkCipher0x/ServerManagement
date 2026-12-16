@@ -210,11 +210,18 @@ public static class SshConnector
         if (known != null && known.Fingerprint == fp && known.Algorithm == e.HostKeyName) return true;
 
         bool changed = known != null && known.Algorithm == e.HostKeyName;
+        // A key of another type while one is already saved is not a first connection (OpenSSH says so too): an attacker
+        // offering a new key type would otherwise get the mild prompt. Shown with the saved keys, in the danger style.
+        bool otherType = known != null && !changed;
+        var saved = string.Join("\n", data.KnownHosts.Where(k => k.Key == key).Select(k => $"Saved:  {k.Algorithm} SHA256:{k.Fingerprint}"));
         var msg = changed
             ? $"WARNING: the host key for {display} ({key}) has CHANGED.\n\nSaved:  {known!.Algorithm} SHA256:{known.Fingerprint}\nNow:    {e.HostKeyName} SHA256:{fp}\n\n" +
               "This happens after a reinstall — or when someone is intercepting the connection. Only continue if you know why it changed."
+            : otherType
+            ? $"{display} ({key}) now offers a host key of a type you haven't trusted for it, while a key of another type is saved.\n\n{saved}\nNow:    {e.HostKeyName} SHA256:{fp}\n\n" +
+              "This can follow a server or app update — or someone intercepting the connection. Compare the new fingerprint with the server's (ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub) before trusting it."
             : $"First connection to {display} ({key}).\n\n{e.HostKeyName}\nSHA256:{fp}\n\nCompare this with the server's fingerprint (ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub) before trusting it.";
-        bool ok = OnUi(() => Ui.Dialogs.Confirm(changed ? "Host key changed" : "Trust this host?", msg, changed ? "Trust the new key" : "Trust and connect", danger: changed));
+        bool ok = OnUi(() => Ui.Dialogs.Confirm(changed ? "Host key changed" : otherType ? "New host key type" : "Trust this host?", msg, changed ? "Trust the new key" : "Trust and connect", danger: changed || otherType));
         if (!ok) throw new HostKeyRejectedException("Host key not trusted.");
         if (known != null) data.KnownHosts.RemoveAll(k => k.Key == key && k.Algorithm == e.HostKeyName);
         data.KnownHosts.Add(new KnownHost { Key = key, Algorithm = e.HostKeyName, Fingerprint = fp });

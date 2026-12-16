@@ -72,6 +72,9 @@ public sealed class InstalledAddon
     /// through <see cref="AddonPackages.ReadInstalled"/>.</summary>
     public bool Sealed { get; set; }
     public List<string> RunLog { get; set; } = new();
+    /// <summary>ADR-127: the answers to ui.openHost by host id (true = allowed, false = denied), asked once per host and
+    /// kept here in the encrypted settings; see <c>HostOpenGrants</c>.</summary>
+    public Dictionary<string, bool> HostOpenGrants { get; set; } = new();
 
     public string Id => Manifest.Id;
     public string Title => $"{Manifest.Name} {Manifest.Version}";

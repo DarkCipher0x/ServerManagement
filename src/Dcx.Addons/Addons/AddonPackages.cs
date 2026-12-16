@@ -85,6 +85,10 @@ public static class AddonPackages
             if (entries.Count == 0 || entries.Count > MaxFiles) return new(path, empty, sha, size, entries.Count, "", null, new(), $"The package must hold 1–{MaxFiles} files.");
             if (entries.Sum(e => e.Length) > MaxUnpacked) return new(path, empty, sha, size, entries.Count, "", null, new(), "The package unpacks to more than 50 MB.");
             foreach (var e in entries) if (SafeRelative(e.FullName) == null) return new(path, empty, sha, size, entries.Count, "", null, new(), $"Unsafe path in the package: {e.FullName}");
+            // Two entries for one file on disk (same name in another case, or with trailing dots/spaces Windows drops):
+            // the checks below read the first, the install would write the last, so what was approved isn't what runs.
+            if (entries.GroupBy(e => OnDiskName(SafeRelative(e.FullName)!), StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1) is { } dup)
+                return new(path, empty, sha, size, entries.Count, "", null, new(), $"The package holds the same file twice: {dup.First().FullName}");
             var mf = zip.GetEntry("addon.json") ?? throw new InvalidDataException("addon.json is missing at the root of the package.");
             if (mf.Length > 64 * 1024) throw new InvalidDataException("addon.json is too large.");
             AddonManifest m;
@@ -135,7 +139,9 @@ public static class AddonPackages
                 var tmp = Path.Combine(Path.GetTempPath(), "dcx-addon-" + Guid.NewGuid().ToString("N") + ".exe");
                 try
                 {
-                    zip.GetEntry(m.Entry.Replace('\\', '/'))!.ExtractToFile(tmp);
+                    // 2026-12 sweep: the same case-insensitive, normalised lookup as the rest of this method (GetEntry is exact,
+                    // so an entry named with other case threw a NullReferenceException instead of showing the package).
+                    entries.First(e => string.Equals(SafeRelative(e.FullName), SafeRelative(m.Entry), StringComparison.OrdinalIgnoreCase)).ExtractToFile(tmp);
                     var v = Updater.CheckSignature(tmp, Array.Empty<string>(), onlineRevocation: false);
                     signature = v.Signer is { Length: > 0 } who && v.Verdict == UpdateVerdict.UntrustedPublisher ? $"Signed by {who} (signature valid)" : v.Verdict == UpdateVerdict.NotSigned ? "NOT signed" : "Signature INVALID — " + v.Message;
                 }
@@ -156,6 +162,9 @@ public static class AddonPackages
                 refusal ??= problem2;
             }
             refusal ??= PolicyRefusal(m, signature);   // 0.5.1 #7: Group Policy says no before the approval screen opens
+            // Another publisher or signer under the same id is not an update of what the user trusted: every permission is
+            // asked for again (Install keeps no earlier grant either).
+            if (existing != null && !SameOrigin(existing, m, signature)) newPerms = m.Permissions.ToList();
             return new(path, m, sha, size, entries.Count, signature, existing, newPerms, refusal);
         }
         catch (Exception ex) when (ex is InvalidDataException or JsonException or IOException)
@@ -240,6 +249,13 @@ public static class AddonPackages
     /// <summary>A relative path inside the package, or null when it could escape the install folder.</summary>
     public static string? SafeRelative(string p) => PackagePath.SafeRelative(p);
 
+    /// <summary>True when an update comes from the same publisher with the same signature state as the installed add-on.</summary>
+    internal static bool SameOrigin(InstalledAddon installed, AddonManifest m, string signature) =>
+        string.Equals((installed.Manifest.Publisher ?? "").Trim(), (m.Publisher ?? "").Trim(), StringComparison.OrdinalIgnoreCase) && installed.Signature == signature;
+
+    /// <summary>The name Windows gives a package path on disk (each segment loses trailing dots and spaces).</summary>
+    internal static string OnDiskName(string rel) => string.Join('\\', rel.Split('\\').Select(x => x.TrimEnd('.', ' ')));
+
     /// <summary>Installs or updates. <paramref name="grant"/> is what the user approved on this screen; on an update the
     /// previous grants are kept and only <paramref name="grant"/> ∩ NEW permissions are added.</summary>
     public static InstalledAddon Install(PackageInfo info, IEnumerable<string> grant)
@@ -266,7 +282,7 @@ public static class AddonPackages
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                 byte[] plain;
                 using (var es = e.Open()) using (var ms = new MemoryStream()) { es.CopyTo(ms); plain = ms.ToArray(); }
-                hashes[rel] = Convert.ToHexString(SHA256.HashData(plain));
+                if (!hashes.TryAdd(rel, Convert.ToHexString(SHA256.HashData(plain)))) throw new InvalidDataException("the same file twice: " + e.FullName);
                 // Data-only add-ons (theme, portal browser, shared library) are read only by the app: their files are
                 // encrypted at rest like the rest of the store. A program add-on's files must stay runnable by Windows.
                 File.WriteAllBytes(target, m.Entry.Length == 0 ? SecureStore.Encrypt(plain, SealContext(m.Id, m.Version, rel)) : plain);
@@ -279,14 +295,15 @@ public static class AddonPackages
         var existing = Find(m.Id);
         var approved = grant.Intersect(m.Permissions).ToHashSet();
         var a = existing ?? new InstalledAddon();
-        var oldFolder = existing?.Folder;
-        var granted = existing == null ? approved : existing.Granted.Intersect(m.Permissions).Concat(approved.Intersect(info.NewPermissions)).ToHashSet();
+        if (existing != null && !SameOrigin(existing, m, info.Signature)) a.HostOpenGrants.Clear();   // ADR-127: a new publisher or signer is asked again
+        var granted = existing == null || !SameOrigin(existing, m, info.Signature) ? approved : existing.Granted.Intersect(m.Permissions).Concat(approved.Intersect(info.NewPermissions)).ToHashSet();
         a.Manifest = m; a.Granted = granted.ToList(); a.Folder = folder; a.Files = hashes; a.PackageSha256 = sha;
         a.Signature = info.Signature; a.Updated = DateTime.Now; a.DisabledReason = null; a.Enabled = true; a.Sealed = m.Entry.Length == 0;
         if (existing == null) All.Add(a);
         AppSettings.Save();
         Directory.CreateDirectory(DataFolder(m.Id));
-        if (oldFolder != null && !oldFolder.Equals(folder, StringComparison.OrdinalIgnoreCase)) { try { if (Directory.Exists(oldFolder)) Directory.Delete(oldFolder, true); } catch (Exception ex) { Log.Write("Add-on old version", ex); } }
+        // The old version, and any an earlier update could not delete (a just-exited add-on can hold a handle briefly).
+        FolderDelete.RemoveOtherVersions(Path.Combine(AddonsRoot, m.Id), folder, "Add-on old version");
         AuditLog.Write("you", "addons", existing == null ? "add-on installed" : "add-on updated", $"{m.Id} {m.Version} · granted: {string.Join(",", a.Granted)} · {info.Signature} · sha256 {sha[..16]}…");
         ThemeAddons.Reapply(a);
         NotifyKinds(a);
@@ -396,8 +413,8 @@ public static class AddonPackages
 
     public static void Remove(InstalledAddon a, bool deleteData = true)
     {
-        try { var dir = Path.Combine(AddonsRoot, a.Id); if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch (Exception ex) { Log.Write("Add-on remove", ex); }
-        if (deleteData) { try { if (Directory.Exists(DataFolder(a.Id))) Directory.Delete(DataFolder(a.Id), true); } catch (Exception ex) { Log.Write("Add-on data remove", ex); } }
+        FolderDelete.TryDelete(Path.Combine(AddonsRoot, a.Id), "Add-on remove");
+        if (deleteData) FolderDelete.TryDelete(DataFolder(a.Id), "Add-on data remove");
         All.Remove(a);
         AppSettings.Save();
         AuditLog.Write("you", "addons", "add-on removed", $"{a.Id} {a.Manifest.Version}");

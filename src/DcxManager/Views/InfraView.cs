@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -180,6 +181,8 @@ public sealed class InfraView : UserControl, IDisposable
             Menus.Item(c.AllowChanges ? "🔒 Make read-only" : "🔓 Allow changes…", () => { Select(); _allow.IsChecked = !c.AllowChanges; ToggleAllow(); }),
             s.P is ITlsPinned { LastSeenSha256.Length: > 0 } ? Menus.Item("Trust certificate…", () => { Select(); Trust(); }) : null,
             s.P is ITlsPinned && c.TlsSha256.Length > 0 ? Menus.Item("Copy pinned certificate fingerprint", () => Menus.Clip(ProxmoxProvider.Pretty(c.TlsSha256))) : null,
+            s.P is IPrivateCaTrust ? Menus.Item(c.TlsCaPem.Length > 0 ? "Trust a different private CA…" : "Trust a private CA…", () => { Select(); TrustCa(c); }, tip: "Your organisation's root CA, trusted for this connection only (Windows' roots then don't count for it)") : null,
+            s.P is IPrivateCaTrust && c.TlsCaPem.Length > 0 ? Menus.Item("Stop trusting the private CA", () => { Select(); ForgetCa(c); }, tip: TlsPin.DescribeCa(c.TlsCaPem)) : null,
             Menus.Sep(),
             web ? Menus.Item("🌐 Open web UI", () => PortalUi.OpenAddress(c.Endpoint, c.Environment), enabled: Browser.PortalBrowser.Enabled, tip: Browser.PortalBrowser.Enabled ? c.Endpoint : "The portal browser is off (Settings → Integrations)") : null,
             c.Endpoint.Length > 0 ? Menus.Item("Copy address", () => Menus.Clip(c.Endpoint)) : null,
@@ -521,6 +524,7 @@ public sealed class InfraView : UserControl, IDisposable
             (c.Kind == "proxmox" ? "Compare it with the fingerprint on the Proxmox host (shell: pvenode cert info, or the node's Certificates page)."
              : c.Kind == "vsphere" ? "Compare it with vCenter's machine certificate (vSphere Client → Administration → Certificates → Certificate Management, or your browser's certificate details for the vCenter address)."
              : c.Kind == "unifi" ? "Compare it with the console's certificate (your browser's certificate details for the console's address, or UniFi OS → Settings → Control Plane → certificate)."
+             : c.Kind == "aap" ? "Compare it with the certificate of the Automation Platform gateway or controller (your browser's certificate details for its address, or openssl x509 -fingerprint -sha256 -in the certificate on the server). If your organisation runs its own CA, “Trust a private CA…” is the better choice."
              : c.Kind == "redfish" ? "Compare it with the BMC's certificate (iLO: Security → SSL Certificate; iDRAC: iDRAC Settings → Services → SSL; Supermicro: Configuration → SSL Certificates; XCC: Security → SSL)."
              : "Compare it with the certificate on the server (Unraid: Settings → Management Access → certificate, or openssl x509 -fingerprint -sha256 on the server).") + " Trust it only if they match.\n\n" +
             (changed ? "⚠ This is NOT the certificate you trusted before. That happens after a certificate renewal — or an interception. Be sure before continuing." : "It will be pinned: a different certificate later is refused."),
@@ -528,6 +532,44 @@ public sealed class InfraView : UserControl, IDisposable
         c.TlsSha256 = p.LastSeenSha256;
         AppData.Save();
         AuditLog.Write("you", "infra:" + c.Name, changed ? "TLS certificate re-pinned" : "TLS certificate pinned", ProxmoxProvider.Pretty(p.LastSeenSha256));
+        _state.Remove(c.Id);
+        _ = RefreshAsync();
+    }
+
+    /// <summary>0.6.55 (ADR-125): a private root CA for this connection only. The file is checked (a self-signed CA certificate
+    /// valid today), its subject and SHA-256 are shown for comparison, and only the certificate is kept (never a key).</summary>
+    private void TrustCa(ProviderConfig c)
+    {
+        if (Closed(c) || !Restrictions.Check("infra.edit")) return;
+        var dlg = new Microsoft.Win32.OpenFileDialog { Title = "Your organisation's root CA certificate", Filter = "Certificates|*.pem;*.crt;*.cer;*.der|All files|*.*" };
+        if (dlg.ShowDialog() != true) return;
+        TlsPin.CaInfo ca;
+        try
+        {
+            var info = new FileInfo(dlg.FileName);
+            if (info.Length > 64 * 1024) throw new ArgumentException("That isn't a certificate file (larger than 64 KB).");
+            ca = TlsPin.ReadCa(File.ReadAllBytes(dlg.FileName));
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException) { Dialogs.Error("Private CA", ex.Message, explain: false); return; }
+        if (!Dialogs.Confirm("Trust this CA for “" + c.Name + "”?",
+            $"{ca.Subject}\nValid {ca.NotBefore:yyyy-MM-dd} to {ca.NotAfter:yyyy-MM-dd}\nSHA-256 {TlsPin.Pretty(ca.Sha256)}\n\n" +
+            $"Compare the fingerprint with your CA's before trusting it. From then on {c.Endpoint} must present a certificate issued under this CA, for its own host name and for server authentication; " +
+            "Windows' trusted roots no longer count for this connection, and no other connection is affected. A pinned certificate, if any, still decides first.",
+            "Trust this CA", danger: true)) return;
+        c.TlsCaPem = ca.Pem;
+        AppData.Save();
+        AuditLog.Write("you", "infra:" + c.Name, "private CA trusted", $"{ca.Subject} · {TlsPin.Pretty(ca.Sha256)}");
+        _state.Remove(c.Id);
+        _ = RefreshAsync();
+    }
+
+    private void ForgetCa(ProviderConfig c)
+    {
+        if (Closed(c) || !Restrictions.Check("infra.edit")) return;
+        if (!Dialogs.Confirm("Stop trusting the private CA", $"“{c.Name}” will check its certificate against Windows' trusted roots again ({TlsPin.DescribeCa(c.TlsCaPem)}).", "Stop trusting")) return;
+        c.TlsCaPem = "";
+        AppData.Save();
+        AuditLog.Write("you", "infra:" + c.Name, "private CA no longer trusted");
         _state.Remove(c.Id);
         _ = RefreshAsync();
     }

@@ -16,7 +16,7 @@ public static class VpnConfig
     public sealed record Imported(string Kind, string Config, string? PrivateKey, string? Psks, bool NeedsAuth, List<string> Routes, bool RouteAll, List<string> Dns, List<string> Warnings, string SuggestedName);
 
     private static readonly Regex KeyRx = new(@"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$");   // a 32-byte base64 key
-    private static readonly Regex OvpnForbidden = new(@"^\s*(script-security|up|down|up-pre|route-up|route-pre-down|ipchange|tls-verify|auth-user-pass-verify|client-connect|client-disconnect|learn-address|plugin|management\S*|daemon|inetd|log|log-append|writepid|status|dev-node|windows-driver)\b", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+    private static readonly Regex OvpnForbidden = new(@"^\s*(script-security|up|down|up-pre|route-up|route-pre-down|ipchange|tls-verify|auth-user-pass-verify|client-connect|client-disconnect|learn-address|plugin|management\S*|daemon|inetd|log|log-append|writepid|status|dev-node|windows-driver|config|cd|chroot|askpass|crl-verify|extra-certs|tmp-dir|replay-persist|pkcs11-providers|providers|engine|win-sys|tls-export-cert|client-config-dir)\b", RegexOptions.Multiline | RegexOptions.IgnoreCase);
 
     public static string DetectKind(string text) => Regex.IsMatch(text, @"^\s*\[Interface\]", RegexOptions.Multiline | RegexOptions.IgnoreCase) ? "wireguard" : "openvpn";
 
@@ -127,11 +127,27 @@ public static class VpnConfig
     private static Imported ImportOpenVpn(string text, string fileName)
     {
         var warnings = new List<string>();
+        // OpenVPN also reads "--plugin …" and "\"plugin\" …" as directives, which the checks below look for written plainly:
+        // outside the inline <ca>/<key>… blocks, a directive must start its line as a plain word.
+        string? block = null;
+        foreach (var raw in text.Split('\n'))
+        {
+            var line = raw.Trim();
+            // OpenVPN ends an inline block at a line that STARTS with its close tag ("</ca>x" too), and reads the rest of the
+            // file as directives again: match that, so nothing after a loosely written close tag skips the checks below.
+            if (block != null) { if (line.StartsWith($"</{block}>", StringComparison.OrdinalIgnoreCase)) block = null; continue; }
+            if (Regex.Match(line, @"^<([A-Za-z][A-Za-z0-9-]*)>$") is { Success: true } open) { block = open.Groups[1].Value; continue; }
+            if (line.Length > 0 && line[0] is not ('#' or ';') && !Regex.IsMatch(line, @"^[A-Za-z]"))
+                throw new ArgumentException($"“{Short(line)}”: write each directive as a plain word at the start of its line (no --, quotes or symbols)");
+        }
+        if (block != null) throw new ArgumentException($"the inline <{block}> block is never closed");
         if (OvpnForbidden.Match(text) is { Success: true } bad) throw new ArgumentException($"the configuration contains “{bad.Value.Trim()}”, which runs programs or changes logging — the app refuses it");
         string? key = null;
         var cfg = Regex.Replace(text, @"<key>\s*(.*?)\s*</key>\n?", m => { key = m.Groups[1].Value.Trim(); return ""; }, RegexOptions.Singleline);
         if (Regex.IsMatch(cfg, @"^\s*key\s+\S", RegexOptions.Multiline)) throw new ArgumentException("“key <file>” points at a file: inline the key (<key>…</key>) and import again");
-        if (Regex.IsMatch(cfg, @"^\s*(ca|cert|tls-auth|tls-crypt|pkcs12|dh|secret)\s+\S", RegexOptions.Multiline)) throw new ArgumentException("the configuration points at separate files: inline them (<ca>, <cert>, <tls-auth>…) and import again");
+        if (Regex.IsMatch(cfg, @"^\s*(ca|capath|cert|tls-auth|tls-crypt|tls-crypt-v2|pkcs12|dh|secret)\s+\S", RegexOptions.Multiline)) throw new ArgumentException("the configuration points at separate files: inline them (<ca>, <cert>, <tls-auth>…) and import again");
+        if (Regex.Match(cfg, @"^\s*(http-proxy|socks-proxy)\s+\S+\s+\S+\s+(\S+)", RegexOptions.Multiline | RegexOptions.IgnoreCase) is { Success: true } px && !px.Groups[2].Value.StartsWith("auto", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"{px.Groups[1].Value} names a credentials file: the app refuses file references");
         bool needsAuth = Regex.IsMatch(cfg, @"^\s*auth-user-pass\b", RegexOptions.Multiline);
         cfg = Regex.Replace(cfg, @"^\s*auth-user-pass\b.*$", "auth-user-pass", RegexOptions.Multiline);   // never a file argument
         var routes = new List<string>(); bool all = false; var dns = new List<string>();

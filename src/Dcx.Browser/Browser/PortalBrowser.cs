@@ -120,14 +120,16 @@ public static class PortalBrowser
 /// <summary>Bookmarks, profiles, certificate pins and the browser's policies (ADR-032). No UI here.</summary>
 public static class Portals
 {
-    public const int MaxUrl = 2048;
+    /// <summary>0.6.55 (review): the ONE address limit for the portal browser: bookmarks, the address bar, every
+    /// top-level navigation (script ones too), the certificate proof and Fill sign-in.</summary>
+    public const int MaxUrl = 8192;
     public const string ProfilePrefix = "dcx-";
 
     public static List<PortalBookmark> All => AppData.Current.Portals;
     public static PortalBookmark? Find(string? id) => id == null ? null : All.FirstOrDefault(b => b.Id == id);
     public static IEnumerable<PortalBookmark> ForHost(string hostId) => All.Where(b => b.HostId == hostId);
 
-    /// <summary>Only http(s), absolute, no user:password@ in the address (the vault is the place for that), ≤ 2048 characters.</summary>
+    /// <summary>Only http(s), absolute, no user:password@ in the address (the vault is the place for that), ≤ <see cref="MaxUrl"/> characters.</summary>
     public static string? ValidateUrl(string? url)
     {
         if (string.IsNullOrWhiteSpace(url)) return "an address is required";
@@ -173,6 +175,46 @@ public static class Portals
     /// <summary>Every profile a saved bookmark uses, plus the general one.</summary>
     public static IEnumerable<string> ProfilesInUse() => All.Select(ProfileFor).Append(ProfilePrefix + "general").Distinct().OrderBy(p => p);
 
+    // ---- ADR-132 (DarkCipher0x, 2026-11-29): a browser profile per pinned host:port ------------------------------------------
+    // WebView2 keeps a certificate allowance (AlwaysAllow) per host and certificate for the whole profile, so the only
+    // profile that ever holds one is the pinned host:port's own: "dcxpin-<the pin's id>-<8 hex of the base profile>" (the
+    // base: the environment's, a named one), or "<incognito tab>-pin-<the pin's id>" (InPrivate). The pin's id is random,
+    // new at every trust (WebCertPin.ProfileId), so a replaced or forgotten pin's profile is never reused, and the name
+    // carries no host, user name, secret or clock time; "dcxpin-" can't be a base profile ("dcx-..."). Whether a profile's
+    // pin still exists is read from its name alone (start-up clean-up, 2026-11-29 review).
+
+    private static readonly Regex PinProfileRx = new("^dcxpin-([0-9a-f]{16})-[0-9a-f]{8}$"), IncognitoPinRx = new("^incognito-[0-9a-f]{16}-pin-([0-9a-f]{16})$");
+
+    /// <summary>The pin's profile id, given one (and saved) if it has none yet (a pin trusted before 0.6.55).</summary>
+    public static string ProfileIdOf(WebCertPin pin)
+    {
+        if (!Regex.IsMatch(pin.ProfileId, "^[0-9a-f]{16}$")) { pin.ProfileId = NewProfileId(); Save(); }
+        return pin.ProfileId;
+    }
+
+    private static string NewProfileId() => Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+
+    public static string PinProfileFor(string baseProfile, WebCertPin pin)
+    {
+        var id = ProfileIdOf(pin);
+        if (baseProfile.StartsWith("incognito-", StringComparison.Ordinal)) return baseProfile + "-pin-" + id;
+        return "dcxpin-" + id + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(baseProfile.ToLowerInvariant())))[..8].ToLowerInvariant();
+    }
+
+    /// <summary>A pin profile's name (a saved one or an incognito tab's), and the pin id in it.</summary>
+    public static bool IsPinProfile(string name, out string pinId)
+    {
+        var m = PinProfileRx.Match(name);
+        if (!m.Success) m = IncognitoPinRx.Match(name);
+        pinId = m.Success ? m.Groups[1].Value : "";
+        return m.Success;
+    }
+
+    public static bool IsPinProfile(string name) => IsPinProfile(name, out _);
+
+    /// <summary>True when the pin this profile belongs to still exists (with the same id).</summary>
+    public static bool PinProfileInUse(string name) =>
+        IsPinProfile(name, out var id) && AppData.Current.WebPins.Any(p => string.Equals(p.ProfileId, id, StringComparison.Ordinal));
     public static void Save() => AppData.Save();
 
     // ---- per-site pop-ups and sound (0.6.33) --------------------------------------------------------------------
@@ -271,13 +313,17 @@ public static class Portals
     public static TlsDecision Decide(string hostPort, string sha256) =>
         TlsPin.Check(Pin(hostPort)?.Sha256 ?? "", sha256, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors);
 
+    /// <summary>ADR-132: a pin was added, replaced or removed for this host:port (its dedicated views are replaced).</summary>
+    public static event Action<string>? PinChanged;
+
     public static void Trust(string hostPort, string sha256, string subject)
     {
         var p = Pin(hostPort);
         var old = p?.Sha256;
         if (p == null) AppData.Current.WebPins.Add(p = new WebCertPin { HostPort = hostPort });
-        p.Sha256 = sha256.ToUpperInvariant(); p.Subject = subject.Length > 200 ? subject[..200] : subject; p.Trusted = DateTime.Now;
+        p.Sha256 = sha256.ToUpperInvariant(); p.Subject = subject.Length > 200 ? subject[..200] : subject; p.Trusted = DateTime.Now; p.ProfileId = NewProfileId();   // ADR-132: a new trust is a new browser profile
         Save();
+        PinChanged?.Invoke(hostPort);
         AuditLog.Write("you", "browser", old == null ? "web certificate trusted" : "web certificate replaced", $"{hostPort} · SHA-256 {TlsPin.Pretty(p.Sha256)}" + (old != null ? $" (was {TlsPin.Pretty(old)})" : ""));
     }
 
@@ -286,6 +332,7 @@ public static class Portals
         if (Pin(hostPort) is not { } p) return;
         AppData.Current.WebPins.Remove(p);
         Save();
+        PinChanged?.Invoke(hostPort);
         AuditLog.Write("you", "browser", "web certificate forgotten", $"{hostPort} · SHA-256 {TlsPin.Pretty(p.Sha256)}");
     }
 
@@ -356,7 +403,14 @@ public static class Portals
         if (!string.Equals(want.Scheme, now.Scheme, StringComparison.OrdinalIgnoreCase) || !string.Equals(want.Host, now.Host, StringComparison.OrdinalIgnoreCase) || want.Port != now.Port)
             return $"this page is {now.Scheme}://{now.Host}:{now.Port}, not the bookmark's {want.Scheme}://{want.Host}:{want.Port}";
         if (security is WebSecurity.Untrusted or WebSecurity.Changed) return "the certificate is not trusted";
-        return null;
+        // 0.6.55 (review): an allow-list. HTTPS fills only once its page arrived over a certificate Windows trusts or the
+        // pinned one; plain HTTP keeps its warning (the browser asks first, a decision for DarkCipher0x). Anything else, such as no
+        // page yet or a failed load, is refused.
+        if (string.Equals(now.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return security is WebSecurity.Secure or WebSecurity.Pinned ? null : "the page has not loaded over a checked certificate";
+        if (string.Equals(now.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            return security == WebSecurity.NotSecure ? null : "the page has not loaded";
+        return "not a web page";
     }
 
     // 0.6.20 (DarkCipher0x: "the "Fill sign-in" isnt working on the webpage"): sign-in forms are found inside open shadow
@@ -400,8 +454,13 @@ public static class Portals
 
     /// <summary>The script that fills the first visible password field and the user-name field before it. Values travel as
     /// JSON string literals, so nothing in a password can break out of the script.</summary>
-    public static string SignInScript(string user, string password) => $$"""
+    /// <summary>The bookmark's origin as a page reports it (location.origin): the scripts that carry a secret check it
+    /// themselves, because the page can navigate between the app's origin check and the script running.</summary>
+    public static string OriginOf(PortalBookmark b) => Uri.TryCreate(b.Url, UriKind.Absolute, out var u) ? u.GetLeftPart(UriPartial.Authority) : "null";
+
+    public static string SignInScript(string user, string password, string origin) => $$"""
         (() => {
+          if (location.origin !== {{JsonSerializer.Serialize(origin)}}) return 'wrong-origin';
           const u = {{JsonSerializer.Serialize(user)}}, p = {{JsonSerializer.Serialize(password)}};
         {{FormKit}}
           const pw = all.find(isPw);
@@ -417,8 +476,9 @@ public static class Portals
         """;
 
     /// <summary>The first step of a two-step sign-in: the user-name box only.</summary>
-    public static string SignInUserScript(string user) => $$"""
+    public static string SignInUserScript(string user, string origin) => $$"""
         (() => {
+          if (location.origin !== {{JsonSerializer.Serialize(origin)}}) return 'wrong-origin';
           const u = {{JsonSerializer.Serialize(user)}};
         {{FormKit}}
           const box = all.find(isUser);
@@ -429,8 +489,9 @@ public static class Portals
         """;
 
     /// <summary>The authenticator code into the page's code box.</summary>
-    public static string SignInCodeScript(string code) => $$"""
+    public static string SignInCodeScript(string code, string origin) => $$"""
         (() => {
+          if (location.origin !== {{JsonSerializer.Serialize(origin)}}) return 'wrong-origin';
           const c = {{JsonSerializer.Serialize(code)}};
         {{FormKit}}
           const box = all.find(isOtp);

@@ -1,6 +1,8 @@
 using System.Windows;
 using System.Windows.Controls;
 using DcxManager.Ansible;
+using DcxManager.Infra;
+using DcxManager.Infra.Aap;
 using DcxManager.Services;
 using DcxManager.Sessions;
 
@@ -12,6 +14,10 @@ namespace DcxManager.Views;
 /// limit / tags / extra vars / become), ansible-lint, ansible-vault, ansible-galaxy, the inventory graph, ansible-doc,
 /// ansible-config and the version check. Output streams in, masked. Anything that changes servers asks first (PRODUCTION
 /// hosts in the run mean typing PRODUCTION); vault and become passwords go to the control node on stdin only.
+/// <para>0.6.55 (ADR-125): the Automation Platform panel launches job templates and workflows of a saved Red Hat Ansible
+/// Automation Platform / AWX connection (Infrastructure → Add → Automation) through its API: limit, check mode and extra vars
+/// when the template prompts for them, its survey and launch-time passwords asked here (never stored), output streamed from
+/// the job's events; Stop cancels the job in AAP.</para>
 /// </summary>
 public sealed class AnsibleView : UserControl, IDisposable
 {
@@ -38,6 +44,14 @@ public sealed class AnsibleView : UserControl, IDisposable
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 6) };
     private readonly TextBox _out = new() { IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
     private CancellationTokenSource? _cts;
+    // ---- Automation Platform (0.6.55) ----
+    private readonly ComboBox _aapConn = new() { Width = 260, ToolTip = "A saved Automation Platform / AWX connection (Infrastructure → Add → Automation)" };
+    private readonly ComboBox _aapTemplate = new() { Width = 320, ToolTip = "Job templates and workflows this token can see (↻ to load)" };
+    private readonly TextBox _aapLimit = Box(140, "", "Limit (host pattern), only when the template prompts for it on launch");
+    private readonly TextBox _aapVars = Box(240, "", "Extra variables as a JSON object, e.g. {\"version\": \"1.2\"}, only when the template prompts for them");
+    private readonly CheckBox _aapCheck = new() { Content = "check mode", ToolTip = "Ansible's dry run (job type check), only when the template prompts for the job type" };
+    private readonly TextBlock _aapHint = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4) };
+    private (AapClient.JobKind Kind, int Id)? _aapRunning;
     private readonly List<Button> _buttons = new();
 
     /// <summary>The self-test replaces the runner so nothing real runs.</summary>
@@ -47,6 +61,19 @@ public sealed class AnsibleView : UserControl, IDisposable
     internal Func<IReadOnlyCollection<HostEntry>, bool>? ConfirmForTest { get; set; }
 
     private List<string> _wsl = new();
+
+    /// <summary>The saved Automation Platform connections; keeps the current pick.</summary>
+    private void FillAap()
+    {
+        var was = (_aapConn.SelectedItem as ComboBoxItem)?.Tag as ProviderConfig;
+        _aapConn.Items.Clear();
+        foreach (var c in AppData.Current.InfraProviders.Where(c => c.Kind == "aap").OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase))
+            _aapConn.Items.Add(new ComboBoxItem { Content = $"{c.Name}  ·  {c.Environment}", Tag = c });
+        _aapConn.SelectedItem = _aapConn.Items.OfType<ComboBoxItem>().FirstOrDefault(i => i.Tag == was) ?? (_aapConn.Items.Count > 0 ? _aapConn.Items[0] : null);
+        _aapHint.Text = _aapConn.Items.Count == 0
+            ? "No Automation Platform connection yet: add one under Infrastructure → ＋ Add → Automation (an API token in the vault), then come back here."
+            : "Launches run in Automation Platform with the template's own inventory and credentials. Survey answers and passwords are asked at launch and never stored; extra vars are not written to the audit log.";
+    }
 
     /// <summary>The control nodes: WSL distributions (read once) and the saved Linux SSH hosts; keeps the current pick.</summary>
     private void FillNodes()
@@ -85,7 +112,7 @@ public sealed class AnsibleView : UserControl, IDisposable
 
         FillHosts();
         // 0.5.0: hosts added, renamed or removed elsewhere show here at once (ticks and the chosen node are kept).
-        Live.While(this, h => AppData.Changed += h, h => AppData.Changed -= h, () => { FillNodes(); FillHosts(); });
+        Live.While(this, h => AppData.Changed += h, h => AppData.Changed -= h, () => { FillNodes(); FillHosts(); FillAap(); });
         var invHead = new WrapPanel();
         invHead.Children.Add(Label("inventory hosts (select)"));
         invHead.Children.Add(Run("☷ Preview inventory", () => { _out.Text = Inventory().Yaml; _status.Text = $"{Inventory().Entries.Count} host(s) in the inventory."; return Task.CompletedTask; }));
@@ -109,6 +136,16 @@ public sealed class AnsibleView : UserControl, IDisposable
             Run("⇩ Galaxy collections -r", () => Go("Galaxy collections", AnsibleCommands.CollectionInstall(_file.Text), changes: true, inventory: false, nodeChange: true), tip: "ansible-galaxy collection install -r <file>"),
             Run("☷ Installed", () => Go("Installed collections and roles", AnsibleCommands.Installed(), false, inventory: false)),
             Label("doc"), _doc, Run("? Doc", () => Go("Doc", AnsibleCommands.Doc(_doc.Text), false, inventory: false)), Run("⚙ Config", () => Go("Config", AnsibleCommands.Config(), false, inventory: false))));
+        // 0.6.55: Red Hat Ansible Automation Platform / AWX through its API.
+        FillAap();
+        _aapHint.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
+        var aap = new StackPanel { Margin = new Thickness(0, 4, 0, 4) };
+        aap.Children.Add(_aapHint);
+        aap.Children.Add(Bar(Label("connection"), _aapConn, Run("↻ Templates", AapLoadAsync, tip: "Loads the job templates and workflows this token can see")));
+        aap.Children.Add(Bar(Label("template"), _aapTemplate, Label("limit"), _aapLimit, _aapCheck, Label("extra vars"), _aapVars,
+            Run("▶ Launch", AapLaunchAsync, primary: true, tip: "Asks for the survey and any launch-time passwords, confirms, launches and streams the job's output; ■ Stop cancels the job in AAP"),
+            Run("☷ Recent jobs", AapRecentAsync, tip: "The last 25 jobs on this connection")));
+        head.Children.Add(new Expander { Header = "Red Hat Ansible Automation Platform (API)", Content = aap, IsExpanded = AppData.Current.InfraProviders.Any(c => c.Kind == "aap"), Margin = new Thickness(0, 2, 0, 6) });
         // The output: copy, save, or keep it with an incident (the full text, masked as shown).
         var outBar = new WrapPanel();
         outBar.Children.Add(Label("output"));
@@ -195,6 +232,150 @@ public sealed class AnsibleView : UserControl, IDisposable
         if (_out.Text.Length > 400_000) _out.Text = _out.Text[^300_000..];
         _out.ScrollToEnd();
     }
+
+    // ---- Automation Platform (0.6.55, ADR-125) -------------------------------------------------------------------------
+
+    /// <summary>The self-test builds the provider over a fake API here.</summary>
+    internal Func<ProviderConfig, AapProvider>? AapProviderForTest { get; set; }
+    internal TimeSpan AapPollEvery { get; set; } = TimeSpan.FromSeconds(2);
+    private readonly Dictionary<string, AapProvider> _aapProviders = new();
+
+    private sealed record AapTemplate(int Id, string Name, bool Workflow, bool Survey)
+    {
+        public override string ToString() => (Workflow ? "⇶ " : "▶ ") + Name + (Survey ? "  (survey)" : "");
+    }
+
+    /// <summary>The chosen connection's provider (one per connection and trust setting, so its API is found once), after the
+    /// lock and read-only checks the Infrastructure screen makes.</summary>
+    private AapProvider AapSelected(bool launching)
+    {
+        if ((_aapConn.SelectedItem as ComboBoxItem)?.Tag is not ProviderConfig c) throw new InvalidOperationException("Add an Automation Platform connection under Infrastructure → ＋ Add → Automation first.");
+        if (Locks.IsLocked("infra:" + c.Id) && !Locks.IsOpen("infra:" + c.Id)) throw new InvalidOperationException($"“{c.Name}” is locked: unlock it on the Infrastructure screen.");
+        if (launching && !c.AllowChanges) throw new InvalidOperationException($"“{c.Name}” is read-only: turn on “Allow changes” for it on the Infrastructure screen first.");
+        var key = $"{c.Id}|{c.Endpoint}|{c.CredentialId}|{c.TlsSha256}|{TlsPinKey(c.TlsCaPem)}";
+        if (!_aapProviders.TryGetValue(key, out var p)) _aapProviders[key] = p = AapProviderForTest?.Invoke(c) ?? new AapProvider(c);
+        return p;
+    }
+
+    private static string TlsPinKey(string pem) => pem.Length == 0 ? "" : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(pem)))[..16];
+
+    private static async Task<AapClient> AapClientAsync(AapProvider p, CancellationToken ct)
+    {
+        try { return await p.ClientAsync(ct); }
+        catch (System.Net.Http.HttpRequestException) when (p.LastTls != TlsDecision.Accept)
+        { throw new InvalidOperationException("The certificate isn't trusted: use Test connection on the Infrastructure screen to trust it or its CA."); }
+    }
+
+    private async Task AapLoadAsync()
+    {
+        var p = AapSelected(false);
+        var api = await AapClientAsync(p, CancellationToken.None);
+        var items = new List<AapTemplate>();
+        foreach (var t in await api.ListAsync("job_templates/?order_by=name", 2000, CancellationToken.None))
+            items.Add(new AapTemplate(AapClient.Id(AapClient.S(t, "id")), AapClient.Clean(AapClient.S(t, "name"), 200), false, AapClient.S(t, "survey_enabled") == "true"));
+        foreach (var t in await api.ListAsync("workflow_job_templates/?order_by=name", 1000, CancellationToken.None))
+            items.Add(new AapTemplate(AapClient.Id(AapClient.S(t, "id")), AapClient.Clean(AapClient.S(t, "name"), 200), true, AapClient.S(t, "survey_enabled") == "true"));
+        var was = (_aapTemplate.SelectedItem as AapTemplate)?.Id;
+        _aapTemplate.ItemsSource = items;
+        _aapTemplate.SelectedItem = items.FirstOrDefault(i => i.Id == was) ?? items.FirstOrDefault();
+        _status.Text = $"{items.Count} template(s) on {p.Config.Name} ({(api.Gateway ? "AAP 2.5+ gateway" : "controller / AWX")} {api.Version}).";
+    }
+
+    private async Task AapRecentAsync()
+    {
+        var p = AapSelected(false);
+        var api = await AapClientAsync(p, CancellationToken.None);
+        var jobs = await api.ListAsync("unified_jobs/?order_by=-id", 25, CancellationToken.None);
+        _out.Text = $"$ recent jobs  —  on {p.Config.Name}\n" + string.Join("\n", jobs.Select(j =>
+            $"{AapClient.S(j, "id"),7}  {AapClient.S(j, "status"),-11} {AapClient.S(j, "type"),-15} {AapClient.Clean(AapClient.S(j, "name"), 80)}  {AapClient.S(j, "started")}"));
+        _status.Text = $"{jobs.Count} recent job(s) on {p.Config.Name}.";
+    }
+
+    /// <summary>A plain survey answer (test hook: <see cref="PromptForTest"/>).</summary>
+    private string? AskText(string what, string initial) => PromptForTest != null ? PromptForTest(what) : Dialogs.Prompt("Automation Platform", what, initial);
+
+    /// <summary>Survey, passwords, confirmation, launch, then the job's output until it ends (or Stop cancels it in AAP).</summary>
+    private async Task AapLaunchAsync()
+    {
+        var p = AapSelected(true);
+        if (_aapTemplate.SelectedItem is not AapTemplate t) throw new InvalidOperationException("Load the templates (↻ Templates) and pick one.");
+        var api = await AapClientAsync(p, CancellationToken.None);
+        var info = await api.LaunchInfoAsync(t.Id, t.Workflow, CancellationToken.None);
+        var answers = new Dictionary<string, string>();
+        foreach (var q in info.Survey)
+        {
+            var label = q.Question + (q.Required ? "" : " (optional)") + (q.Choices.Count > 0 ? $"\nOne of: {string.Join(", ", q.Choices)}" : "") + (q.Secret && q.HasStoredSecret ? "\nLeave empty to use the value saved in AAP." : "");
+            var a = q.Secret ? Ask(label) : AskText(label, q.Default);
+            if (a == null) return;
+            answers[q.Variable] = a;
+        }
+        var passwords = new Dictionary<string, string>();
+        foreach (var name in info.PasswordsNeeded)
+        {
+            var a = Ask($"The template's credential needs “{name}” at launch:");
+            if (a == null) return;
+            passwords[name] = a;
+        }
+        // Refuses what the template doesn't prompt for, before anything runs.
+        var body = AapClient.LaunchBody(info, new AapClient.Launch(_aapLimit.Text, _aapCheck.IsChecked == true, _aapVars.Text, answers, passwords), t.Workflow);
+        var c = p.Config;
+        bool check = body.ContainsKey("job_type");
+        bool strict = Envs.IsProduction(c.Environment) && !check;
+        var confirm = $"Template:     {t.Name}{(t.Workflow ? " (workflow)" : "")}\nConnection:   {c.Name} · {c.Endpoint}\nEnvironment:  {c.Environment}\n" +
+                      $"Limit:        {(body.ContainsKey("limit") ? body["limit"] : "the template's own")}\nMode:         {(check ? "check (dry run)" : "run")}\n\n" +
+                      "It runs in Automation Platform with the template's inventory and credentials" + (check ? " and reports what would change." : " and may change those hosts.");
+        if (!Dialogs.Confirm("Launch — " + t.Name, confirm, "Launch", danger: !check, typeToConfirm: strict ? t.Name : null, banner: (c.Environment, t.Name))) return;
+
+        _cts?.Cancel(); _cts = new CancellationTokenSource();
+        var ct = _cts.Token;
+        var kind = t.Workflow ? AapClient.JobKind.WorkflowJob : AapClient.JobKind.Job;
+        var id = await api.LaunchAsync(t.Id, t.Workflow, body, CancellationToken.None);
+        _aapRunning = (kind, id);
+        // The audit trail: who, what, where and the job id. Never the extra vars, survey answers or passwords.
+        AuditLog.Write("you", "ansible", "AAP launch " + t.Name, $"{c.Name}; job {id}{(body.ContainsKey("limit") ? "; limit " + body["limit"] : "")}{(check ? "; check" : "")}");
+        _out.Text = $"$ {t.Name}  —  job {id} on {c.Name}\n";
+        _status.Text = $"{t.Name}: job {id} is running in Automation Platform… (■ Stop cancels it)";
+        string st = "";
+        try
+        {
+            int last = 0;
+            var seen = new HashSet<string>();
+            while (true)
+            {
+                (st, _) = await api.StatusAsync(kind, id, ct);
+                if (kind == AapClient.JobKind.WorkflowJob)
+                    foreach (var line in await api.WorkflowNodesAsync(id, ct)) { if (seen.Add(line)) Append(Redaction.Mask(line)); }
+                else
+                {
+                    var (lines, next) = await api.EventsAsync(kind, id, last, ct);
+                    last = next;
+                    foreach (var line in lines) Append(Redaction.Mask(line));
+                }
+                if (AapClient.Finished(st)) break;
+                await Task.Delay(AapPollEvery, ct);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            try { await api.CancelAsync(kind, id, CancellationToken.None); Append($"■ cancel requested for job {id}"); AuditLog.Write("you", "ansible", "AAP cancel " + t.Name, $"{c.Name}; job {id}"); }
+            catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException or System.Net.Http.HttpRequestException) { Append("✕ cancel failed: " + ex.Message); }
+            throw;
+        }
+        finally { _aapRunning = null; }
+        _status.Text = st == "successful" ? $"{t.Name}: job {id} finished successfully." : $"{t.Name}: job {id} ended “{st}” — see the output.";
+        AuditLog.Write("you", "ansible", "AAP job finished", $"{c.Name}; job {id}; {st}");
+    }
+
+    internal void AapSelectForTest(string providerId, string template, string limit, bool check, string vars)
+    {
+        _aapConn.SelectedItem = _aapConn.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (i.Tag as ProviderConfig)?.Id == providerId);
+        _aapTemplate.SelectedItem = (_aapTemplate.ItemsSource as IEnumerable<AapTemplate>)?.FirstOrDefault(x => x.Name == template);
+        _aapLimit.Text = limit; _aapCheck.IsChecked = check; _aapVars.Text = vars;
+    }
+    internal Task AapLoadForTest() => AapLoadAsync();
+    internal Task AapLaunchForTest() => AapLaunchAsync();
+    internal void StopForTest() => _cts?.Cancel();
+    internal bool AapRunningForTest => _aapRunning != null;
 
     public void Dispose() => _cts?.Cancel();
 

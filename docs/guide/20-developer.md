@@ -55,7 +55,7 @@ $env:DCX_DATA_DIR = $null
 ```
 
 `build.ps1`:
-1. builds Debug and runs the full self-test against a temporary store (allowed 10 minutes; it takes about 5);
+1. builds Debug and runs the full self-test against a temporary store (allowed 20 minutes; it takes about 10);
 2. refuses to package on any failure (the report is left in `%TEMP%\dcx-selftest-<guid>\report.txt`);
 3. publishes Release (no `.pdb`) and builds the WiX MSI, the portable zip, `update.json`, a copy of the release notes and the checksums into `dist\<version>\`.
 

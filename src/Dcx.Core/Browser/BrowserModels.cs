@@ -32,4 +32,6 @@ public sealed class WebCertPin
     public string Sha256 { get; set; } = "";
     public string Subject { get; set; } = "";
     public DateTime Trusted { get; set; } = DateTime.Now;
+    /// <summary>ADR-132: a random id given at each trust; it names this pin's browser profiles (never shown).</summary>
+    public string ProfileId { get; set; } = "";
 }

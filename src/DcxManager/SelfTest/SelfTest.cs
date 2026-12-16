@@ -302,6 +302,9 @@ public static partial class SelfTest
         catch (Exception ex) { Fail("Vultr deploy", ex); }
         try { await SatelliteTests.RunAsync(Ok, Fail); }
         catch (Exception ex) { Fail("Satellite tests", ex); }
+        // 0.6.55 (ADR-125): Red Hat Ansible Automation Platform / AWX (fake controller API) and the private CA.
+        try { await AapTests.RunAsync(Ok, Fail); }
+        catch (Exception ex) { Fail("Automation Platform tests", ex); }
 
         // 0.3.0 §13: editor tools (Vim engine and profiles, text editor, hex editor).
         try { await EditorTests.RunAsync(Ok, Fail); }

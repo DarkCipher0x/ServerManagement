@@ -35,6 +35,75 @@ public static class AddonApi
         Task.FromResult(Envs.Confirm(host, $"{a.Manifest.Name}: {title}",
             $"{detail}\n\nThe add-on “{a.Manifest.Name}” ({a.Manifest.Publisher}, {a.Manifest.Version}) asks to do this. Allow it?", "Allow", danger: true));
 
+    /// <summary>ADR-127: the ui.openHost question (tests replace it): add-on, host, view -> true = allow, false = deny,
+    /// null = cancelled or no answer (nothing is remembered).</summary>
+    internal static Func<InstalledAddon, HostEntry, string, Task<bool?>> HostOpenAsker = (a, h, view) => Task.FromResult<bool?>(
+        Ui.Dialogs.Choose($"{a.Manifest.Name}: open {h.Display}",
+            $"The add-on '{a.Manifest.Name}' ({a.Manifest.Publisher}, {a.Manifest.Version}) asks to open the saved host {h.Display} ({h.Endpoint}) in the {view} view."
+            // One answer covers every view of the host (2026-11-28 review: a "server" view allowed without this warning let the
+            // add-on open the terminal later without asking), so the terminal warning is always shown.
+            + "\n\nIf you allow it, this add-on can also open this host's TERMINAL, WHICH CONNECTS AT ONCE with the host's own sign-in: it can start a session to this host whenever it runs, without asking again."
+            + "\n\nYour answer is remembered for this add-on and this host until you revoke it in Settings > Add-ons.",
+            new[] { "Allow", "Deny", "Cancel" }, cancelIndex: 2) switch { 0 => true, 1 => false, _ => null });
+
+    /// <summary>ADR-130 (2026-11 review, gap 6; fixes ADR-067): the lock categories (<see cref="Locks.Categories"/> keys)
+    /// each bridge route touches, from its parameters and context. Every fixed and registered route is declared here (the
+    /// self-test fails on one that isn't, and the dispatcher refuses it); app.call is checked per capability in
+    /// <see cref="Capabilities.RunAsync"/>.</summary>
+    private static readonly string[] NoCategory = Array.Empty<string>();
+
+    private static readonly Dictionary<string, Func<JsonObject, AddonContext, IEnumerable<string>>> RouteCategories = new(StringComparer.Ordinal)
+    {
+        ["app.info"] = (_, _) => NoCategory, ["app.capabilities"] = (_, _) => NoCategory, ["ui.notify"] = (_, _) => NoCategory,
+        ["app.call"] = (_, _) => NoCategory,     // the capability's own categories: Capabilities.RunAsync
+        ["files.pick"] = (_, _) => NoCategory,   // a dialog the user drives; the user picks the file
+        ["hosts.list"] = (_, _) => new[] { "hosts" },
+        ["hosts.add"] = (_, _) => new[] { "hosts" },
+        ["hosts.update"] = (p, _) => HostCategories(p),
+        ["hosts.remove"] = (p, _) => HostCategories(p),
+        ["incidents.active"] = (_, _) => new[] { "incidents" }, ["incidents.list"] = (_, _) => new[] { "incidents" }, ["incidents.addEvent"] = (_, _) => new[] { "incidents" },
+        ["notes.search"] = (_, _) => new[] { "notes" }, ["notes.create"] = (_, _) => new[] { "notes" },
+        ["credentials.request"] = (_, _) => new[] { "credentials" },   // and the picked credential's own: CredentialCategories
+        // The live screen of a saved host's session (not its stored logs). A local shell has no lock category.
+        ["terminal.screen"] = (_, ctx) => ctx.Host is { IsAdHoc: false } h ? HostCategories(h) : NoCategory,
+        ["ui.open"] = (p, _) => p["screen"]?.ToString() is { } s && Locks.CategoryOfScreen(s) is { } c ? new[] { c } : NoCategory,
+        ["ui.openHost"] = (p, _) => HostCategories(p).Concat(p["view"]?.ToString() is "commander" or "notes" ? new[] { p["view"]!.ToString() } : NoCategory),
+    };
+
+    private static IEnumerable<string> HostCategories(JsonObject p) =>
+        p["hostId"]?.ToString() is { Length: > 0 } id && AppData.Current.FindHost(id) is { } h ? HostCategories(h) : new[] { "hosts" };
+    private static IEnumerable<string> HostCategories(HostEntry h) => h.IsShared ? new[] { "hosts", "team" } : new[] { "hosts" };
+
+    /// <summary>ADR-130: where a picked credential lives beyond Credentials (a team library, Bitwarden, Password Safe).</summary>
+    public static IEnumerable<string> CredentialCategories(Credential c)
+    {
+        if (c.IsShared) yield return "team";
+        if (c.External.StartsWith("bw:", StringComparison.Ordinal)) yield return "bitwarden";
+        if (c.External.StartsWith("ps:", StringComparison.Ordinal)) yield return "beyondtrust";
+    }
+
+    /// <summary>ADR-130: refuses (-32001) a route whose categories are locked, and a known route that declares none.</summary>
+    public static void RefuseLockedCategories(string method, JsonObject p, AddonContext ctx)
+    {
+        if (RouteCategories.TryGetValue(method, out var of)) { RefuseCategories(of(p, ctx)); return; }
+        if (IsKnownRoute(method)) throw new AddonHost.AddonError(-32001, method + " declares no lock category, so add-ons can't call it");
+    }
+
+    public static void RefuseCategories(IEnumerable<string> categories)
+    {
+        foreach (var c in categories.Distinct())
+            if (Locks.IsCategoryLocked(c)) throw new AddonHost.AddonError(-32001, $"{Locks.FindCategory(c)?.Title ?? c} is locked; add-ons can't use locked categories");
+    }
+
+    public static bool IsKnownRoute(string method) => Fixed.Any(f => f.Name == method) || Find(method) != null;
+
+    /// <summary>Self-test: every fixed and registered route and whether it declares its categories.</summary>
+    public static List<(string Route, bool Declared)> RouteDeclarations() =>
+        Fixed.Select(f => f.Name).Concat(AllMethods.Select(m => m.Name)).Distinct().Select(n => (n, RouteCategories.ContainsKey(n))).ToList();
+
+    /// <summary>Self-test: the categories a route touches for these parameters.</summary>
+    public static IEnumerable<string> CategoriesOf(string method, JsonObject p, AddonContext ctx) => RouteCategories.TryGetValue(method, out var of) ? of(p, ctx) : NoCategory;
+
     private static readonly List<AddonMethod> Methods = new();
     private static bool _builtIns;
 
@@ -120,7 +189,8 @@ public static class AddonApi
         bool declined = result.StartsWith("User declined", StringComparison.Ordinal);
         log.Add($"{(declined ? "⛔" : "→")} {tool}{(declined ? ": declined" : "")}");
         if (declined) throw new AddonHost.AddonError(-32003, "the user declined");
-        return new JsonObject { ["tool"] = tool, ["result"] = result };
+        // Masked like everything the AI is given: an add-on's process can send what it reads anywhere.
+        return new JsonObject { ["tool"] = tool, ["result"] = Redaction.Mask(result) };
     }
 
     // ---- registered methods: hosts and UI --------------------------------------------------------------------------
@@ -131,7 +201,11 @@ public static class AddonApi
         if (v == null) { if (required) throw new AddonHost.AddonError(-32602, $"\"{name}\" is required"); return ""; }
         if (v is not JsonValue jv || !jv.TryGetValue<string>(out var s)) throw new AddonHost.AddonError(-32602, $"\"{name}\" must be a string");
         if (s.Length > max) throw new AddonHost.AddonError(-32602, $"\"{name}\" is longer than {max:N0} characters");
-        if (s.Any(c => char.IsControl(c) && c is not ('\n' or '\t'))) throw new AddonHost.AddonError(-32602, $"\"{name}\" contains control characters");
+        // Only notes may span lines: a line break in a name could push the rest of an approval out of view, and one in a
+        // user name or address would end a line of an .rdp file or an ssh_config block.
+        bool multiline = name == "notes";
+        if (s.Any(c => char.IsControl(c) && !(multiline && c is '\n' or '\t') || char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format))
+            throw new AddonHost.AddonError(-32602, $"\"{name}\" contains control, line-break or invisible characters");
         return s.Trim();
     }
 
@@ -243,6 +317,7 @@ public static class AddonApi
                 if (!await Approver(a, $"remove host {h.Display}", $"Remove the saved host {h.Display} ({h.Endpoint})? Its credentials stay in the vault.", h)) throw new AddonHost.AddonError(-32003, "the user declined");
                 AppData.Current.Hosts.Remove(h);
                 Locks.Forget("host:" + h.Id);
+                HostOpenGrants.ForgetHost(h.Id);   // ADR-127
                 AppData.Save();
                 AuditLog.Write("addon:" + a.Id, h.Display, "host removed by an add-on (approved)", h.Endpoint);
                 return new JsonObject { ["removed"] = true };
@@ -259,18 +334,44 @@ public static class AddonApi
                 return Task.FromResult<JsonNode?>(new JsonObject { ["opened"] = screen });
             }));
         Methods.Add(new("ui.openHost", "ui.control",
-            "Open a saved host: {\"hostId\",\"view\": server|terminal|files|commander|notes} (a terminal connects with the host's own sign-in)",
-            (a, p, _, _) =>
+            "Open a saved host: {\"hostId\",\"view\": server|terminal|files|commander|notes} (a terminal connects with the host's own sign-in; the user is asked once per host)",
+            async (a, p, _, _) =>
             {
                 var id = Str(p, "hostId", 64, required: true);
                 var h = AppData.Current.FindHost(id) ?? throw new AddonHost.AddonError(-32602, "no such host");
+                // ADR-127 order: category locks, the item lock, then the remembered answer or the question, then open.
+                if (Locks.IsCategoryLocked("hosts")) throw new AddonHost.AddonError(-32001, "the Hosts category is locked in the app");
                 if (Locks.IsLocked("host:" + h.Id)) throw new AddonHost.AddonError(-32001, $"“{h.Display}” is locked; add-ons can't use locked items");
                 var view = Str(p, "view", 20);
-                if ((view.Length == 0 ? "server" : view) is not ("server" or "terminal" or "files" or "commander" or "notes"))
+                if (view.Length == 0) view = "server";
+                if (view is not ("server" or "terminal" or "files" or "commander" or "notes"))
                     throw new AddonHost.AddonError(-32602, "\"view\" must be server, terminal, files, commander or notes");
-                if (OpenHostView?.Invoke(h, view.Length == 0 ? "server" : view) != true) throw new AddonHost.AddonError(-32000, "the main window is not open");
-                AuditLog.Write("addon:" + a.Id, h.Display, "add-on opened a host view", view.Length == 0 ? "server" : view);
-                return Task.FromResult<JsonNode?>(new JsonObject { ["opened"] = view.Length == 0 ? "server" : view });
+                if (view is "commander" or "notes" && Locks.IsCategoryLocked(view)) throw new AddonHost.AddonError(-32001, $"the {view} screen is locked; add-ons can't open locked screens");
+                if (OpenHostView == null) throw new AddonHost.AddonError(-32000, "the main window is not open");
+                // ADR-127 (2026-11 review, gap 2): asked once per add-on and host; the answer is remembered until revoked.
+                if (HostOpenGrants.Answer(a, h.Id) is { } known)
+                {
+                    if (!known)
+                    {
+                        AuditLog.Write("addon:" + a.Id, h.Display, "add-on host open refused (remembered answer)", view);
+                        throw new AddonHost.AddonError(-32001, $"opening {h.Display} was denied for this add-on (Settings > Add-ons to change it)");
+                    }
+                }
+                else
+                {
+                    var answer = await HostOpenAsker(a, h, view);
+                    if (answer is not { } said)
+                    {
+                        AuditLog.Write("addon:" + a.Id, h.Display, "add-on host open cancelled (nothing remembered)", view);
+                        throw new AddonHost.AddonError(-32003, "the user cancelled");
+                    }
+                    HostOpenGrants.Set(a, h.Id, said);
+                    AuditLog.Write("addon:" + a.Id, h.Display, said ? "add-on host open allowed (remembered)" : "add-on host open denied (remembered)", view);
+                    if (!said) throw new AddonHost.AddonError(-32001, $"opening {h.Display} was denied for this add-on");
+                }
+                if (OpenHostView.Invoke(h, view) != true) throw new AddonHost.AddonError(-32000, "the main window is not open");
+                AuditLog.Write("addon:" + a.Id, h.Display, "add-on opened a host view", view);
+                return new JsonObject { ["opened"] = view };
             }));
     }
 }

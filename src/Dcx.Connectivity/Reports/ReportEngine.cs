@@ -288,44 +288,79 @@ public static class ReportEngine
 
     public static string Html(ServerReport r)
     {
+        // 0.6.55: the same document as the app's report screen (ReportDoc): house theme colours, an eyebrow, title and one
+        // meta line, health and finding counts, sections under hairlines, findings separated by rules (no cards or pills),
+        // severity as a coloured dot and word, commands in one quiet code block. No script: it stays a plain, safe file.
         static string E(string s) => WebUtility.HtmlEncode(s);
-        string Sev(string s) => s switch { "critical" => "#ff5f6d", "high" => "#ff9f43", "medium" => "#e8c547", "low" => "#4aa8ff", _ => "#8aa" };
+        static string P(string s) => E(s).Replace("\n", "<br>");
+        static string Sev(string s) => s switch { "critical" => "var(--critical)", "high" => "var(--bad)", "medium" => "var(--warn)", "low" => "var(--info)", _ => "var(--muted)" };
+        static string Health(string s) => s switch { "critical" => "var(--critical)", "degraded" => "var(--warn)", "ok" => "var(--good)", _ => "var(--muted)" };
         var accent = "#" + AccentHex();
+        var order = new[] { "critical", "high", "medium", "low", "info" };
+        var counts = string.Join(" · ", order.Select(s => (s, n: r.Findings.Count(f => f.Severity == s))).Where(x => x.n > 0).Select(x => $"{x.n} {x.s}"));
+        var kind = r.Hosts.Count > 1 ? "Fleet report" : r.Window.StartsWith('(') ? "Log analysis" : "Health &amp; log report";
         var sb = new StringBuilder();
         sb.Append($$"""
             <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
             <title>{{E(r.Title)}}</title>
             <style>
-            :root { --bg:#0a1112; --card:#101b1c; --fg:#bcd8d5; --muted:#7fa6a3; --line:#1d3133; --accent:{{accent}}; }
-            @media (prefers-color-scheme: light) { :root { --bg:#f6fafa; --card:#fff; --fg:#0e2324; --muted:#4d6b69; --line:#d5e3e2; } }
-            body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.55 "Segoe UI", system-ui, sans-serif; }
-            main { max-width: 980px; margin: 0 auto; padding: 28px 16px 60px; }
-            h1 { font: 700 22px "Cascadia Mono", Consolas, monospace; margin: 0 0 6px; } h2 { font-size: 16px; border-bottom: 1px solid var(--line); padding-bottom: 4px; margin-top: 28px; }
-            .meta { color: var(--muted); font-size: 12.5px; } .pill { display:inline-block; padding:1px 8px; border-radius:3px; font: 700 11px Consolas, monospace; color:#000; }
-            .f { background: var(--card); border:1px solid var(--line); border-left:3px solid var(--sev); border-radius:3px; padding:10px 14px; margin:10px 0; }
-            .f h3 { margin:0 0 4px; font-size: 14.5px; } pre { background: var(--bg); border:1px solid var(--line); padding:8px 10px; overflow-x:auto; font: 12px "Cascadia Mono", Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
-            .src { color: var(--muted); font-size: 11.5px; } footer { color: var(--muted); font-size: 11.5px; margin-top: 40px; } a { color: var(--accent); }
-            .brand { font: 700 11px "Segoe UI", system-ui, sans-serif; letter-spacing: .14em; color: var(--accent); margin-bottom: 8px; }
+            :root { --bg:#050909; --surface:#0b1314; --fg:#bcd8d5; --strong:#d6eeeb; --muted:#5a8986; --line:#16302f; --line2:#234746; --accent:{{accent}};
+                    --good:#36d27a; --warn:#e8c547; --bad:#ff5f6d; --critical:#ff4d5e; --info:#5b9bff; }
+            @media (prefers-color-scheme: light) { :root { --bg:#f1f6f6; --surface:#e3eded; --fg:#08191a; --strong:#000f10; --muted:#4e6e6c; --line:#bcd2d1; --line2:#93b2b0;
+                    --good:#137a3f; --warn:#8a6a00; --bad:#b3202e; --critical:#b3202e; --info:#1f4fb0; } }
+            * { box-sizing: border-box; }
+            body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+            main { max-width: 860px; margin: 0 auto; padding: 48px 24px 72px; }
+            .eyebrow { font-weight:600; font-size:12px; letter-spacing:.12em; text-transform:uppercase; color:var(--accent); margin-bottom:8px; }
+            h1 { font: 600 28px/1.25 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; color:var(--strong); margin:0 0 8px; }
+            .meta { color:var(--muted); font-size:13px; }
+            .glance { margin-top:18px; display:flex; flex-wrap:wrap; gap:6px 18px; align-items:center; }
+            .tag { font: 600 12px "Cascadia Mono", Consolas, monospace; letter-spacing:.04em; text-transform:uppercase; color:var(--c); white-space:nowrap; }
+            .tag::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--c); margin-right:7px; vertical-align:1px; }
+            h2 { font-size:18px; font-weight:600; color:var(--strong); border-bottom:1px solid var(--line); padding-bottom:6px; margin:40px 0 16px; }
+            h2 small { font: 400 13px "Cascadia Mono", Consolas, monospace; color:var(--muted); margin-left:10px; }
+            p { margin: 0 0 10px; }
+            .note { color:var(--warn); font-size:13px; }
+            .f + .f { border-top:1px solid var(--line); margin-top:22px; padding-top:22px; }
+            .fh { display:flex; justify-content:space-between; gap:16px; align-items:baseline; margin-bottom:6px; }
+            .src { color:var(--muted); font-size:13px; text-align:right; }
+            .f h3 { font-size:18px; font-weight:600; color:var(--strong); margin:0 0 8px; line-height:1.35; }
+            .lbl { font-size:11px; font-weight:600; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); margin:16px 0 4px; }
+            .ev { border-left:2px solid var(--line2); padding:2px 0 2px 12px; margin:12px 0 0; color:var(--muted); font: 12.5px/1.55 "Cascadia Mono", Consolas, monospace; white-space:pre-wrap; word-break:break-word; }
+            pre.cmd { background:var(--surface); border-radius:2px; padding:10px 14px; margin:12px 0 0; overflow-x:auto; font: 13px/1.6 "Cascadia Mono", Consolas, monospace; color:var(--accent); white-space:pre-wrap; word-break:break-word; }
+            pre.cmd span { color:var(--muted); user-select:none; }
+            ol { padding-left: 1.6em; } li { margin-bottom: 8px; } li::marker { color: var(--muted); font-family: "Cascadia Mono", Consolas, monospace; }
+            h4 { font-size:14px; font-weight:600; color:var(--strong); margin:22px 0 6px; } h4 small { color:var(--muted); font-weight:400; }
+            pre.dig { background:var(--surface); border-radius:2px; padding:10px 14px; margin:0; overflow-x:auto; font: 12px/1.55 "Cascadia Mono", Consolas, monospace; white-space:pre-wrap; word-break:break-word; }
+            footer { color:var(--muted); font-size:12px; margin-top:56px; padding-top:14px; border-top:1px solid var(--line); }
+            a { color:var(--accent); }
             </style></head><body><main>
             """);
-        sb.Append($"<div class=\"brand\">DARKCIPHER SYSTEMS</div><h1>{E(r.Title)}</h1><div class=\"meta\">{r.Created:yyyy-MM-dd HH:mm} · since {E(r.Window)} · {E(string.Join(", ", r.Hosts))}</div>");
-        sb.Append($"<p><span class=\"pill\" style=\"background:{(r.Health == "critical" ? Sev("critical") : r.Health == "degraded" ? Sev("medium") : "#36d27a")}\">{E(r.Health.ToUpperInvariant())}</span> <span class=\"meta\">{E(r.AiUsed ? "rules + " + r.Engine : r.Engine)}</span></p>");
-        if (r.AiNote.Length > 0) sb.Append($"<p class=\"meta\">{E(r.AiNote)}</p>");
-        sb.Append($"<h2>Summary</h2><p>{E(r.Summary).Replace("\n", "<br>")}</p><h2>Findings</h2>");
-        if (r.Findings.Count == 0) sb.Append("<p>None.</p>");
+        sb.Append($"<div class=\"eyebrow\">DarkCipher Systems · {kind}</div><h1>{E(r.Title)}</h1>");
+        sb.Append($"<div class=\"meta\">{r.Created:dd MMM yyyy, HH:mm} · since {E(r.Window)} · {E(r.AiUsed ? "rules + " + r.Engine : r.Engine)} · {E(string.Join(", ", r.Hosts))}</div>");
+        sb.Append($"<div class=\"glance\"><span class=\"tag\" style=\"--c:{Health(r.Health)}\">{E(r.Health)}</span><span class=\"meta\">{(counts.Length > 0 ? E(counts) : "no findings")}</span></div>");
+        sb.Append($"<h2>Summary</h2><p>{P(r.Summary.Length > 0 ? r.Summary : "No summary.")}</p>");
+        if (r.AiNote.Length > 0) sb.Append($"<p class=\"note\">{P(r.AiNote)}</p>");
+        sb.Append($"<h2>Findings<small>{r.Findings.Count}</small></h2>");
+        if (r.Findings.Count == 0) sb.Append("<p class=\"meta\">Nothing needs attention.</p>");
         foreach (var f in r.Findings)
         {
-            sb.Append($"<div class=\"f\" style=\"--sev:{Sev(f.Severity)}\"><h3><span class=\"pill\" style=\"background:{Sev(f.Severity)}\">{E(f.Severity.ToUpperInvariant())}</span> {E(f.Title)}{(r.Hosts.Count > 1 ? " — " + E(f.Host) : "")}</h3>");
-            if (f.Detail.Length > 0) sb.Append($"<div>{E(f.Detail).Replace("\n", "<br>")}</div>");
-            if (f.Evidence.Length > 0) sb.Append($"<pre>{E(f.Evidence)}</pre>");
-            if (f.Recommendation.Length > 0) sb.Append($"<p><b>Recommendation:</b> {E(f.Recommendation)}</p>");
-            if (f.Commands.Count > 0) sb.Append($"<pre>{E(string.Join("\n", f.Commands))}</pre>");
-            sb.Append($"<div class=\"src\">source: {E(f.Source)}</div></div>");
+            var src = (r.Hosts.Count > 1 ? f.Host + " · " : "") + (f.Source == "ai" ? "AI analysis" : f.Source);
+            sb.Append($"<section class=\"f\"><div class=\"fh\"><span class=\"tag\" style=\"--c:{Sev(f.Severity)}\">{E(f.Severity)}</span><span class=\"src\">{E(src)}</span></div><h3>{E(f.Title)}</h3>");
+            if (f.Detail.Length > 0) sb.Append($"<p>{P(f.Detail)}</p>");
+            if (f.Evidence.Length > 0) sb.Append($"<div class=\"ev\">{E(f.Evidence)}</div>");
+            if (f.Recommendation.Length > 0) sb.Append($"<div class=\"lbl\">Recommendation</div><p>{P(f.Recommendation)}</p>");
+            if (f.Commands.Count > 0)
+            {
+                var prompt = LocalReport.IsLocal(f.Host) ? "PS&gt; " : "$ ";
+                sb.Append("<pre class=\"cmd\">").Append(string.Join("\n", f.Commands.Select(c => $"<span>{prompt}</span>{E(c)}"))).Append("</pre>");
+            }
+            sb.Append("</section>");
         }
-        if (r.NextSteps.Count > 0) { sb.Append("<h2>Next steps</h2><ol>"); foreach (var s in r.NextSteps) sb.Append($"<li>{E(s)}</li>"); sb.Append("</ol>"); }
-        sb.Append("<h2>Evidence digest</h2>");
+        if (r.NextSteps.Count > 0) { sb.Append("<h2>Next steps</h2><ol>"); foreach (var s in r.NextSteps) sb.Append($"<li>{P(s)}</li>"); sb.Append("</ol>"); }
+        sb.Append($"<h2>Evidence digest<small>{r.Evidence.Count}</small></h2>");
         foreach (var e in r.Evidence)
-            sb.Append($"<h3>{E(e.Host)} · {E(e.Title)}{(e.RawLines > 0 ? $" <span class=\"meta\">({e.RawLines} lines)</span>" : "")}</h3>{(e.Error.Length > 0 ? $"<p class=\"meta\">{E(e.Error)}</p>" : "")}{(e.Digest.Trim().Length > 0 ? $"<pre>{E(e.Digest.TrimEnd())}</pre>" : "")}");
+            sb.Append($"<h4>{E(e.Host)} · {E(e.Title)}{(e.RawLines > 0 ? $" <small>({e.RawLines} lines)</small>" : "")}</h4>{(e.Error.Length > 0 ? $"<p class=\"meta\">{E(e.Error)}</p>" : "")}{(e.Digest.Trim().Length > 0 ? $"<pre class=\"dig\">{E(e.Digest.TrimEnd())}</pre>" : "")}");
         sb.Append($"<footer>{E(AppInfo.FooterLine)} · Contains operational data about your servers — share with care.</footer></main></body></html>");
         return sb.ToString();
     }

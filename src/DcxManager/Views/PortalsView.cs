@@ -28,7 +28,7 @@ public static class PortalUi
 
     private static BrowserView OpenNow(PortalBookmark b, bool? window)
     {
-        var view = new BrowserView(b, b.Url);
+        var view = new BrowserView(b, b.Url, bound: BrowserView.BindingFor(b.Url));   // ADR-132: a pinned portal opens in its own view
         var tab = MainWindow.Instance.AddTab("🌐 " + (b.Title.Length > 36 ? b.Title[..36] + "…" : b.Title), view);
         view.Tab = tab;
         if (window ?? AppSettings.Current.PortalOpenIn == "window") MainWindow.Instance.Panes.PopOut(tab);
@@ -57,7 +57,9 @@ public static class PortalUi
     /// <summary>A pop-up as a new tab in the opener's profile; the opener hands it the new window (no navigation of its own).</summary>
     public static BrowserView OpenPopup(BrowserView opener)
     {
-        var view = new BrowserView(opener.Bookmark, null, opener.ProfileName, popup: true, incognito: opener.Incognito);
+        // A pop-up shares its opener's profile (WebView2 needs that for window.open) and so its binding (ADR-132): a pop-up of a
+        // pinned page is bound to the same host:port, and anything else it opens moves to a view of its own.
+        var view = new BrowserView(opener.Bookmark, null, opener.ProfileBase, popup: true, incognito: opener.Incognito, bound: opener.BoundHostPort, exactProfile: opener.ProfileName);
         var tab = MainWindow.Instance.AddTab(opener.Incognito ? "🕶 Pop-up" : "🌐 Pop-up", view);
         view.Tab = tab;
         // 0.6.4: in the opener's window (an extra window keeps its pop-ups), not a new one.

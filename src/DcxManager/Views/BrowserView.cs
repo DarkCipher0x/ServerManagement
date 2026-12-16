@@ -32,7 +32,7 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
     private readonly TextBlock _bannerText = new() { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
     private readonly WrapPanel _bannerButtons = new() { Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly string? _initialUrl;
+    private string? _initialUrl;
     private readonly List<DateTime> _popups = new();
     // 0.6.33: pop-ups blocked on this page (newest last, at most 10) and the button that offers them; sound.
     private readonly List<string> _blockedPopups = new();
@@ -82,13 +82,24 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
     /// <summary>A new incognito profile name: one per tab, so two incognito tabs never share a sign-in.</summary>
     internal static string NewIncognitoProfile() => "incognito-" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
 
-    public BrowserView(PortalBookmark bookmark, string? url, string? profile = null, bool popup = false, bool incognito = false)
+    /// <summary>The profile this view's tab uses for everything that isn't a pinned host:port (the environment's, a named
+    /// one, or the incognito tab's own); <see cref="ProfileName"/> is the one this view runs in.</summary>
+    public string ProfileBase { get; }
+
+    /// <param name="profile">The base profile (see <see cref="ProfileBase"/>); null: the bookmark's, or a new incognito one.</param>
+    /// <param name="exactProfile">The profile to run in regardless (a pop-up must share its opener's).</param>
+    public BrowserView(PortalBookmark bookmark, string? url, string? profile = null, bool popup = false, bool incognito = false, string? bound = null, string? exactProfile = null)
     {
         Bookmark = bookmark;
         Incognito = incognito;
-        ProfileName = profile ?? (incognito ? NewIncognitoProfile() : Portals.ProfileFor(bookmark));
+        ProfileBase = profile ?? (incognito ? NewIncognitoProfile() : Portals.ProfileFor(bookmark));
+        // ADR-132 (2026-11-29): a view bound to a pinned host:port runs in that pin's own profile, the only place its
+        // certificate allowance can live (WebView2 keeps it per profile).
+        ProfileName = exactProfile
+            ?? (bound != null && Portals.Pin(bound) is { } boundPin && !Mutated("shared-profile") ? Portals.PinProfileFor(ProfileBase, boundPin) : ProfileBase);
         _initialUrl = url;
         IsPopup = popup;
+        BoundHostPort = bound;   // ADR-132: the one host:port this view may accept a pinned certificate for
         SetResourceReference(BackgroundProperty, "Bg");
 
         Button B(string text, string tip, Action click)
@@ -189,6 +200,9 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
         try
         {
             WebHost.Paint(_web, "Bg");
+            // ADR-132 (2026-11-29): pin profiles nothing uses any more go before the first portal view of the run starts.
+            try { await CleanUpOnceAsync(); } catch (Exception ex) { App.Log("Portal: old pin profiles", ex); }
+            if (_disposed) return;
             var envTask = WebHost.EnvironmentAsync();
             bool starting = !envTask.IsCompleted;
             if (starting) Banner("⏳ " + WebHost.StartingText(WebHost.UserDataFolder), "Muted");
@@ -246,6 +260,11 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
             // Forgotten certificates must not stay accepted from earlier in this browser session (ADR-032).
             // (The chip's "pinned" state is checked against the pin itself, so the session list needs no clearing.)
             await core.ClearServerCertificateErrorActionsAsync();
+            if (_disposed) return;         // replaced while starting (ADR-132): nothing more to set up on a closed control
+            await StartProofAsync(core);   // ADR-133: the chip and fill need the DevTools proof (without it: never a lock)
+            if (_disposed) return;
+
+            StartRouting(core);            // ADR-132: no request leaves for a host:port this view isn't bound to
             _ready.TrySetResult();
             if (!IsPopup && _initialUrl != null) Go(_initialUrl);
             else if (Incognito && !IsPopup) _addr.Focus();
@@ -271,7 +290,10 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
     /// <summary>Opens an address in this tab (checked: http(s) only, offline mode).</summary>
     public void Go(string url)
     {
-        if (Core == null) return;
+        // ADR-132 replaces views often (a pin changed, a page moved to another host:port): an address given while this
+        // view is still starting is opened once it is ready instead of being dropped (the last one wins).
+        // (Core is set before the start-up awaits the proof and routing set-up: until Ready, the start-up opens it.)
+        if (Core == null || !_ready.Task.IsCompleted) { if (InitError == null && !IsPopup && !_disposed) { _initialUrl = url; if (!_addr.IsKeyboardFocusWithin) _addr.Text = Portals.Display(url); } return; }
         if (Portals.ValidateUrl(url) is { } why) { Banner("⛔ " + char.ToUpper(why[0]) + why[1..] + ".", "Warn"); _addr.Text = _shown; return; }
         HideBanner();
         try { Core.Navigate(url); }
@@ -280,11 +302,31 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
-        if (!Portals.NavigationAllowed(e.Uri, out var why)) { e.Cancel = true; Blocked++; Banner("⛔ " + char.ToUpper(why[0]) + why[1..] + ".", "Warn"); return; }
+        // ADR-133: the app's own refusal page (NavigateToString) keeps the refused address and its refusal.
+        // Only the refusal page's own navigation (NavigateToString: a data: or about:blank address), never another non-http
+        // one that happens to come first (2026-11-28 review).
+        if (_refusalNavigating && (e.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || e.Uri == "about:blank")) { _refusalNavigating = false; return; }
+        RefusalShownFor = null;
+        // One limit for every top-level navigation (script ones too), the bar, the proof and fill (Portals.MaxUrl).
+        if (e.Uri.Length > Portals.MaxUrl) { e.Cancel = true; Blocked++; if (!_addr.IsKeyboardFocusWithin) _addr.Text = _shown; Banner($"\u26D4 The address is longer than {Portals.MaxUrl} characters; it was not opened.", "Warn"); return; }
+        if (!Portals.NavigationAllowed(e.Uri, out var why)) { e.Cancel = true; Blocked++; if (!_addr.IsKeyboardFocusWithin) _addr.Text = _shown; Banner("⛔ " + char.ToUpper(why[0]) + why[1..] + ".", "Warn"); return; }
+        // ADR-132: a redirect to a host:port this view isn't for is not followed (its method can't be seen here, so it is
+        // never converted); the user can open the target with a GET in its own view.
+        if (e.IsRedirected && !Mutated("no-redirect-check") && RedirectLeaves(e.Uri) is { } rhp)
+        {
+            e.Cancel = true; Blocked++; RefusedBeforeSending++;
+            var rgo = e.Uri;
+            if (!_addr.IsKeyboardFocusWithin) _addr.Text = _shown;
+            Banner($"\u26D4 The page redirected to {rhp}, which opens in its own view: the redirect was not followed.", "Warn", ("Open it", () => ReplaceWith(rgo, BindingFor(rgo))));
+            return;
+        }
         if (_blockedPopups.Count > 0 && !e.IsRedirected) ClearBlockedPopups();   // a new page: its own pop-ups
         _loading = true; _reload.Content = "✕";
         _attempted = e.Uri;
-        if (RefusedCert is { } rc && Uri.TryCreate(e.Uri, UriKind.Absolute, out var u) && Portals.HostPort(u) != rc.HostPort) { RefusedCert = null; HideBanner(); }
+        Proof = null;
+        ShowAddress();   // neutral while this navigation is pending: the old page's proof no longer counts (ADR-133)
+        // ADR-133: a new top-level navigation starts clean; a refusal is set again by its own certificate event or proof.
+        if (RefusedCert != null && !Mutated("keep-refusal")) { RefusedCert = null; HideBanner(); }
     }
 
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
@@ -293,6 +335,16 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
         ShowAddress();
         if (!e.IsSuccess && RefusedCert is { } rc && Uri.TryCreate(CurrentUrl, UriKind.Absolute, out var u) && Portals.HostPort(u) == rc.HostPort)
             SetSecurity(rc.Decision == TlsDecision.Mismatch ? WebSecurity.Changed : WebSecurity.Untrusted);
+        // ADR-133: no security report within 5 s of the page being done: the page stays Unverified (fill refused).
+        if (Proof is { SecurityBound: false } waiting)
+        {
+            var lid = waiting.LoaderId;
+            _ = Task.Delay(SecurityReportTimeout).ContinueWith(_ => Dispatcher.BeginInvoke(() =>
+            {
+                if (!_disposed && !Mutated("proof-timeout") && Proof is { } q && q.LoaderId == lid && !q.SecurityBound) { q.Unverified ??= "no security report within 5 s"; ShowAddress(); }
+            }));
+        }
+        LastNavigationDone = DateTime.Now;
         NavigationDone?.Invoke(e.IsSuccess);
     }
 
@@ -308,8 +360,8 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
         {
             "http" => WebSecurity.NotSecure,
             "https" when RefusedCert is { } rc && rc.HostPort == hp => rc.Decision == TlsDecision.Mismatch ? WebSecurity.Changed : WebSecurity.Untrusted,
-            "https" when AcceptedThisSession.TryGetValue(hp, out var sha) && Portals.Pin(hp)?.Sha256 == sha => WebSecurity.Pinned,
-            "https" => WebSecurity.Secure,
+            "https" when Proven(hp) is { } proven => OfferIfRefused(hp, proven),   // ADR-133: only what the page's proof says
+            "https" => WebSecurity.None,
             _ => WebSecurity.None,
         });
         UpdateFill();
@@ -326,7 +378,7 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
             WebSecurity.NotSecure => ("⚠ Not secure · " + host, "Warn", "Plain HTTP: anything you type here, passwords included, crosses the network unencrypted."),
             WebSecurity.Untrusted => ("⛔ Untrusted certificate · " + host, "Bad", "The certificate isn't trusted by Windows and isn't pinned. Click to compare and trust it."),
             WebSecurity.Changed => ("⛔ CERTIFICATE CHANGED · " + host, "Bad", "This host:port now presents a different certificate from the one you trusted. This can mean interception."),
-            _ => ("○", "Muted", "No page loaded."),
+            _ => ("○", "Muted", "Not verified: no page, or its certificate couldn't be confirmed for this address."),
         };
         _chip.Content = text;
         _chip.ToolTip = tip;
@@ -345,7 +397,10 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
             var hp = Portals.HostPort(u);
             var sha = Portals.ShaOfPem(e.ServerCertificate.ToPemEncoding());
             var decision = Portals.Decide(hp, sha);
-            if (decision == TlsDecision.Accept)
+            // ADR-132: AlwaysAllow only in the view bound to exactly this host:port, for its pinned certificate.
+            // 2026-11-29: and only inside that pin's own profile, so no other view (no other tab) shares the allowance.
+            if (decision == TlsDecision.Accept && (string.Equals(BoundHostPort, hp, StringComparison.OrdinalIgnoreCase) || Mutated(BoundHostPort == null ? "general-allow" : "bound-any"))
+                && ((Portals.Pin(hp) is { } pinNow && string.Equals(ProfileName, Portals.PinProfileFor(ProfileBase, pinNow), StringComparison.OrdinalIgnoreCase)) || Mutated("shared-profile")))
             {
                 e.Action = CoreWebView2ServerCertificateErrorAction.AlwaysAllow;
                 AcceptedThisSession[hp] = sha;
@@ -353,6 +408,15 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
                 return;
             }
             e.Action = CoreWebView2ServerCertificateErrorAction.Cancel;
+            // ADR-133: only the main frame's own request (the address being opened) is offered for trust. A refused
+            // sub-resource is blocked quietly: a page never gets another host:port's certificate offered to the user.
+            if (!SameAddress(e.RequestUri, _attempted)) { App.Log("Portal: certificate refused for a sub-resource", new InvalidOperationException($"{hp} SHA-256 {TlsPin.Pretty(sha)} ({decision}) from {Portals.Display(_attempted ?? "")}")); return; }
+            if (decision == TlsDecision.Accept)   // pinned, but this view isn't bound to it: it opens in its own view
+            {
+                var go = e.RequestUri;
+                Dispatcher.BeginInvoke(() => Banner($"\u26D4 {hp} is pinned: it opens in its own view.", "Warn", ("Open it", () => ReplaceWith(go, hp))));
+                return;
+            }
             RefusedCert = (hp, sha, e.ServerCertificate.Subject ?? "", decision, e.ErrorStatus.ToString());
             Dispatcher.BeginInvoke(() =>
             {
@@ -375,20 +439,81 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
                   "Only trust it if the fingerprint matches the one on the device. Any other untrusted certificate on this host:port will be refused." +
                   (changed ? $"\n\nThis REPLACES the certificate you trusted before ({TlsPin.Pretty(Portals.Pin(rc.HostPort)?.Sha256 ?? "")})." : "");
         if (!Dialogs.Confirm(changed ? "Replace trusted certificate" : "Trust certificate", msg, changed ? "Replace" : "Trust", danger: changed, typeToConfirm: changed ? rc.HostPort : null)) return false;
-        Portals.Trust(rc.HostPort, rc.Sha256, rc.Subject);
+        _trusting = this;
+        try { Portals.Trust(rc.HostPort, rc.Sha256, rc.Subject); }
+        finally { _trusting = null; }
         RefusedCert = null;
         HideBanner();
         // A changed certificate may still be cached as refused nowhere, but the old one is cached as accepted: start clean.
-        var again = CurrentUrl;   // the refused address (Reload would only reload the error page)
-        _ = ClearAcceptedAsync().ContinueWith(_ => Dispatcher.BeginInvoke(() => Go(again)));
+        // The refused address: the attempted one when it is the refused host:port (a refusal from a loaded page leaves that
+        // page on screen, so CurrentUrl would reload it), else the current one. Reload would only reload the error page.
+        var again = _attempted is { } att && Uri.TryCreate(att, UriKind.Absolute, out var attU) && Portals.HostPort(attU) == rc.HostPort ? att : CurrentUrl;
+        // Reloaded as a plain GET (Navigate): a form's POST is never sent again, and any length the proof accepts works.
+        // ADR-132: a fresh view bound to that host:port opens the address with a GET; its own certificate event checks the pin.
+        var trustedHp = rc.HostPort;
+        // The view that trusted may be bound to the old pin (a changed certificate): its profile goes once it is replaced.
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_disposed || !Portals.NavigationAllowed(again, out string _)) return;
+            var old = Core is { } c ? new[] { (ProfileName, c.Profile) } : Array.Empty<(string, CoreWebView2Profile)>();
+            DeleteUnusedPinProfiles(old, new[] { this });   // while this view still holds it (see OnPinChanged)
+            ReplaceWith(again, trustedHp);
+        });
         return true;
+    }
+
+    /// <summary>ADR-133: the proof of the last page replaced by the refusal page (self-test).</summary>
+    internal PageProof? LastRefusedProof { get; private set; }
+    /// <summary>The host:port whose page was replaced by the refusal page (until the next navigation).</summary>
+    internal string? RefusalShownFor { get; private set; }
+    /// <summary>The address as the bar shows it (self-test).</summary>
+    internal string AddressShown => _shown;
+    private bool _refusalNavigating;
+
+    /// <summary>ADR-133: a page loaded on a reused allowance whose certificate isn't trusted for its host:port is replaced
+    /// by the app's refusal page; the bar keeps the refused address and offers "Trust this certificate".</summary>
+    private void ShowRefusalPage(string hp, string sha, string subject, bool changed)
+    {
+        if (_disposed || Core == null) return;
+        string H(string s) => System.Net.WebUtility.HtmlEncode(s);
+        var html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Certificate not trusted</title><link rel=\"icon\" href=\"data:,\"></head>"
+            + "<body style=\"font-family:Segoe UI,sans-serif;margin:40px;line-height:1.5\">"
+            + $"<h2>\u26D4 {(changed ? "Certificate changed" : "Not trusted")}: {H(hp)}</h2>"
+            + $"<p>This page arrived over a certificate that {(changed ? "is not the one you trusted" : "isn't trusted")} for <b>{H(hp)}</b>, so the app doesn't show it.</p>"
+            + $"<p>Certificate: {H(subject)}<br>SHA-256: <code>{H(TlsPin.Pretty(sha))}</code></p>"
+            + "<p>Compare the fingerprint with the certificate on the device, then use <b>Trust this certificate\u2026</b> above to trust it for this host:port only.</p></body></html>";
+        _refusalNavigating = true;
+        Core.NavigateToString(html);
+    }
+
+    private static bool SameAddress(string? a, string? b) =>
+        a != null && b != null && Uri.TryCreate(a, UriKind.Absolute, out var ua) && Uri.TryCreate(b, UriKind.Absolute, out var ub)
+        && ua.GetLeftPart(UriPartial.Query) == ub.GetLeftPart(UriPartial.Query);
+
+    /// <summary>ADR-133: a committed page whose proof shows an untrusted or changed certificate (loaded on an allowance the
+    /// browser reused) is offered for trust with THAT page's certificate and host:port, never the last error event's.</summary>
+    private WebSecurity OfferIfRefused(string hp, WebSecurity proven)
+    {
+        if (proven is WebSecurity.Untrusted or WebSecurity.Changed && Proof is { LeafSha256: { } leaf } p && RefusedCert?.HostPort != hp)
+        {
+            var changed = proven == WebSecurity.Changed;
+            RefusedCert = (hp, leaf, p.LeafSubject ?? "", changed ? TlsDecision.Mismatch : TlsDecision.NeedsTrust, "the page loaded over a certificate that isn't trusted for this host:port");
+            LastRefusedProof = p;
+            if (RefusalShownFor != hp) { RefusalShownFor = hp; Dispatcher.BeginInvoke(() => ShowRefusalPage(hp, leaf, p.LeafSubject ?? "", changed)); }
+            Dispatcher.BeginInvoke(() => Banner(changed
+                ? $"\u26D4 CERTIFICATE CHANGED for {hp}: this page presents SHA-256 {TlsPin.Pretty(leaf)}, not the one you trusted. This can mean interception: check the certificate on the device before trusting the new one."
+                : $"\u26D4 {hp} shows a certificate Windows doesn't trust and you haven't trusted for this host:port. SHA-256 {TlsPin.Pretty(leaf)}: compare it with the certificate on the device, then trust it for this host:port only.",
+                "Bad", ("Trust this certificate\u2026", () => TrustRefused())));
+        }
+        return proven;
     }
 
     /// <summary>After a pin is forgotten or replaced: every open portal tab forgets what this browser session accepted.</summary>
     public static async Task ClearAcceptedAsync()
     {
         foreach (var v in Live.ToList())
-            if (v.Core is { } c) { try { await c.ClearServerCertificateErrorActionsAsync(); } catch (Exception ex) { App.Log("Portal certificate cache", ex); } }
+            // ADR-132: a pin change may close (replace) a view while this loop awaits: closed views are skipped.
+            if (!v._disposed) { try { if (v.Core is { } c) await c.ClearServerCertificateErrorActionsAsync(); } catch (Exception ex) when (ex is ObjectDisposedException || v._disposed) { } catch (Exception ex) { App.Log("Portal certificate cache", ex); } }
     }
 
     private void ShowCertificate()
@@ -490,15 +615,43 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
         _fill.ToolTip = c != null ? $"Fill the sign-in form with “{c.Name}” from the vault (only on {Bookmark.Url})." : "Set a vault password on this portal (or its host) to fill sign-in forms.";
     }
 
-    /// <summary>Fills the page's sign-in form from the vault: only on the bookmark's own origin, not over a refused certificate,
-    /// with a warning over plain HTTP. Returns the page script's answer, or why it was refused.</summary>
+    /// <summary>Why sign-in may not be filled into <paramref name="src"/> now, or null: the bookmark's origin and an
+    /// allowed security state (<see cref="Portals.SignInRefusal"/>), and for HTTPS a page that arrived from that very
+    /// host:port, the one whose certificate was checked (0.6.55 review).</summary>
+    public string? FillRefusal(string? src)
+    {
+        if (src is not { Length: > 0 } || src.Length > MaxProofUrl) return "the page address is missing or too long to check";
+        // The state worked out now for this address, not the one the chip last showed (2026-11-28 review: a pin forgotten or
+        // replaced elsewhere doesn't redraw a view that isn't bound to it).
+        if (Portals.SignInRefusal(Bookmark, src, LiveSecurity(src)) is { } why) return why;
+        // ADR-133: the address is parsed again and compared, as parts, with the proof of the page in the main frame.
+        if (Uri.TryCreate(src, UriKind.Absolute, out var u) && u.Scheme == Uri.UriSchemeHttps
+            && (Proof is not { Verified: true } p || p.HostPort != Portals.HostPort(u) || p.Url.Scheme != u.Scheme))
+            return "the certificate was not checked for this address";
+        return null;
+    }
+
+    /// <summary>The security state of <paramref name="src"/> from the current refusal and proof (as <see cref="ShowAddress"/>).</summary>
+    private WebSecurity LiveSecurity(string src)
+    {
+        if (!Uri.TryCreate(src, UriKind.Absolute, out var u)) return WebSecurity.None;
+        if (u.Scheme == Uri.UriSchemeHttp) return WebSecurity.NotSecure;
+        if (u.Scheme != Uri.UriSchemeHttps) return WebSecurity.None;
+        var hp = Portals.HostPort(u);
+        if (RefusedCert is { } rc && rc.HostPort == hp) return rc.Decision == TlsDecision.Mismatch ? WebSecurity.Changed : WebSecurity.Untrusted;
+        return Proven(hp) ?? WebSecurity.None;
+    }
+
+    /// <summary>Fills the page's sign-in form from the vault: only on the bookmark's own origin and an allowed security state
+    /// (<see cref="FillRefusal"/>), with a warning naming the host over plain HTTP. Returns the page script's answer, or why
+    /// it was refused.</summary>
     public async Task<string> FillSignInAsync()
     {
         if (Core == null) return "not ready";
         if (Portals.SignInCredential(Bookmark) is not { } cred) return "no credential";
         var src = _web.Source?.ToString();
-        if (Portals.SignInRefusal(Bookmark, src, Security) is { } why) { Banner("⚿ Sign-in not filled: " + why + ".", "Warn"); return "refused: " + why; }
-        if (Security == WebSecurity.NotSecure && !Dialogs.Confirm("Fill sign-in", $"This page is plain HTTP: the password “{cred.Name}” would cross the network unencrypted when you sign in.\n\nFill it anyway?", "Fill", danger: true))
+        if (FillRefusal(src) is { } why) { Banner("⚿ Sign-in not filled: " + why + ".", "Warn"); return "refused: " + why; }
+        if (Security == WebSecurity.NotSecure && !Dialogs.Confirm("Fill sign-in", $"This page ({Portals.HostPort(new Uri(src!))}) is plain HTTP: the password “{cred.Name}” would cross the network unencrypted when you sign in.\n\nFill it anyway?", "Fill", danger: true))
             return "refused: not secure";
         if (!cred.IsExternal && !await LockGate.EnsureAsync("cred:" + cred.Id, "sign in to " + Portals.Display(src))) return "locked";
         // 0.6.20: the copy buttons offered when a page can't be filled follow the Bitwarden copy policy.
@@ -510,27 +663,31 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
             { Banner("⚿ Sign-in not filled: " + ex.Message, "Warn"); return "refused: " + ex.Message; }
             if (cred.Kind != CredentialKind.Password) { Banner("⚿ Sign-in not filled: that Bitwarden item is an SSH key, not a password.", "Warn"); return "refused: not a password"; }
             // The page may have moved on while the vault was asked: the origin check again, on what is there now.
-            if (Portals.SignInRefusal(Bookmark, _web.Source?.ToString(), Security) is { } again) { Banner("⚿ Sign-in not filled: " + again + ".", "Warn"); return "refused: " + again; }
+            if (FillRefusal(_web.Source?.ToString()) is { } again) { Banner("⚿ Sign-in not filled: " + again + ".", "Warn"); return "refused: " + again; }
         }
         var user = cred.Username.Length > 0 ? cred.Username : Host?.Username ?? "";
         _fillWatch?.Cancel();
         var watch = _fillWatch = new CancellationTokenSource();
         // 0.6.20: the page is asked what it shows first; the password only goes into a page that has a password box.
         var shows = await Script(Portals.SignInProbeScript());
+        // Everything above could wait (the plain-HTTP question, the lock, the vault, the probe): the page may have moved or its
+        // proof changed meanwhile, so the whole check again on what is there now (2026-11-28 review).
+        if (_disposed) return "refused: the view was closed";
+        if (FillRefusal(_web.Source?.ToString()) is { } late) { Banner("⚿ Sign-in not filled: " + late + ".", "Warn"); return "refused: " + late; }
         string result;
         switch (shows)
         {
             case "password":
-                result = await Script(Portals.SignInScript(user, cred.Secret));
+                result = await Script(Portals.SignInScript(user, cred.Secret, Portals.OriginOf(Bookmark)));
                 break;
             case "user":
                 // A sign-in in steps (Synology DSM, Microsoft, Google…): the user name now, the password when its box appears.
-                result = await Script(Portals.SignInUserScript(user));
+                result = await Script(Portals.SignInUserScript(user, Portals.OriginOf(Bookmark)));
                 if (result == "filled-user")
                     Banner($"⚿ User name filled from “{cred.Name}”. Continue on the page: the password is filled when its box appears.", "Accent", CopyActions(cred, user));
                 break;
             case "code" when Totp.Parse(cred.Totp) is { } spec:
-                result = await Script(Portals.SignInCodeScript(Totp.Now(spec).Code));
+                result = await Script(Portals.SignInCodeScript(Totp.Now(spec).Code, Portals.OriginOf(Bookmark)));
                 break;
             default:
                 result = "no-password-field";
@@ -583,11 +740,11 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
             while (DateTime.UtcNow < until && !ct.IsCancellationRequested && !_disposed && (password || spec != null))
             {
                 await Task.Delay(700, ct);
-                if (Core == null || Portals.SignInRefusal(Bookmark, _web.Source?.ToString(), Security) != null) return;   // left the origin
+                if (Core == null || FillRefusal(_web.Source?.ToString()) != null) return;   // left the origin
                 var shows = await Script(Portals.SignInProbeScript());
                 if (password && shows == "password")
                 {
-                    var r = await Script(Portals.SignInScript(user, cred.Secret));
+                    var r = await Script(Portals.SignInScript(user, cred.Secret, Portals.OriginOf(Bookmark)));
                     if (!r.StartsWith("filled")) continue;
                     password = false;
                     HideBanner();
@@ -596,7 +753,7 @@ public sealed partial class BrowserView : UserControl, IDisposable, IHostView
                 }
                 else if (!password && spec != null && shows == "code")
                 {
-                    var r = await Script(Portals.SignInCodeScript(Totp.Now(spec).Code));
+                    var r = await Script(Portals.SignInCodeScript(Totp.Now(spec).Code, Portals.OriginOf(Bookmark)));
                     if (r != "filled-code") continue;
                     MainWindow.Instance?.Status($"⚿ TOTP code filled from “{cred.Name}”");
                     AuditLog.Write("you", "browser", "TOTP code filled into a web sign-in", $"{cred.Name} → {Portals.Display(_web.Source?.ToString())}");

@@ -77,7 +77,12 @@ public static class OfflineTests
                 Offline.SetAllowed(Array.Empty<string>(), resolvePrivateNames: true);
                 try { Offline.EnforceStatic("only-on-the-jump-host.example", "t"); } catch { throw new Exception("jump target without DNS refused"); }
                 try { Offline.EnforceStatic("198.51.100.7", "t"); throw new Exception("jump target with public IP allowed"); } catch (OfflineBlockedException) { }
-                ok("offline mode rule: off = unchanged; on = loopback/private/LAN names allowed, public IPs and internet services refused, DNS names allowed only when every address is private (fails closed), approved names/*.suffix/IP/CIDR (v4+v6), validation refuses /0 and junk, jump targets checked without DNS");
+                // 2026-12 sweep: scans checked only their first target.
+                var scanTargets = await Offline.AllowedTargetsAsync(new[] { "10.0.0.5", "198.51.100.7", "lab.example", "public.example", "mixed.example", "nx.example" }, "a port scan");
+                if (!scanTargets.SequenceEqual(new[] { "10.0.0.5", "lab.example" })) throw new Exception("scan targets: " + string.Join(",", scanTargets));
+                await DcxManager.Net.PortScanner.RunAsync(new[] { "127.0.0.1", "public.example" }, new[] { 1 }, new Progress<DcxManager.Net.OpenPort>(), new Progress<int>(), CancellationToken.None, timeoutMs: 200, detect: false);
+                if (!Offline.Blocked.Take(5).Any(b => b.Purpose == "a port scan" && b.Host == "public.example")) throw new Exception("port scan's second target not refused");
+                ok("offline mode rule: off = unchanged; on = loopback/private/LAN names allowed, public IPs and internet services refused, DNS names allowed only when every address is private (fails closed), approved names/*.suffix/IP/CIDR (v4+v6), validation refuses /0 and junk, jump targets checked without DNS, every scan target checked (not only the first)");
             }
             catch (Exception ex) { fail("offline mode rule", ex); }
 

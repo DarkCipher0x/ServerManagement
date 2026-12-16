@@ -395,6 +395,13 @@ public partial class App : Application
         DispatcherWatchdog.Start(Dispatcher);   // 0.5.3: WPF's work queue can't stall for good if its wake-up message is lost
         CaptureGuard.Install();   // 0.5.4: the mouse is never left captured once every button is up (outside menus and popups)
         DcxManager.Ssh.ExternalSsh.CleanUp();
+        // 2026-11 review: sandboxed (Low-integrity) add-ons could read the store and the keyring and unwrap the DPAPI key.
+        // The store and the logs get a "no read up" label before any add-on can run (the scratch store in a self-test too).
+        NoReadUp.Apply(SecureStore.DataDir);
+        NoReadUp.Apply(Services.Log.Dir);
+        // ADR-126: the rest of the fixed list (the store's home, the cache) in the background; program add-ons wait for it.
+        // A self-test leaves the installation's folders alone.
+        if (!selfTest) LabelledFolders.StartAtLaunch(LabelledFolders.Roots(SecureStore.DataDir, SecureStore.HomeDir, Services.Log.Dir, AppInfo.CacheDir));
         // 0.6.33: files that earlier versions (or the browser engine) left in the cache folders are encrypted by Windows,
         // in the background after start-up. The self-test leaves the installation's folders alone.
         if (!selfTest) _ = Task.Run(async () =>

@@ -100,18 +100,31 @@ public sealed class ReportView : UserControl, IDisposable
         _stop.Click += (_, _) => _cts?.Cancel();
 
         // ---- right: result ----
-        var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
-        void B(string t, Action a, string? tip = null) { var b = new Button { Content = t, Style = (Style)FindResource("SmallButton"), ToolTip = tip, Margin = new Thickness(0, 0, 6, 4) }; b.Click += (_, _) => a(); bar.Children.Add(b); }
-        B("⤓ HTML…", () => Export("html"), "Self-contained HTML report (plain file — not encrypted)");
-        B("⤓ Markdown…", () => Export("md"));
-        B("⧉ Copy Markdown", () => { if (_report != null) Menus.Clip(ReportEngine.Markdown(_report)); });
-        B("⇗ Share…", Share, "Windows Share sheet (Mail, Teams, Nearby Sharing…) with the HTML report attached — a plain copy");
+        // 0.6.55: one quiet bar above the document — which report (history), then Export ▾ for the files and copies, the
+        // AI actions, and Delete — instead of a row of eight buttons.
+        var bar = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
+        var acts = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
+        void B(string t, Action a, string? tip = null) { var b = new Button { Content = t, Style = (Style)FindResource("SmallButton"), ToolTip = tip, Margin = new Thickness(6, 0, 0, 4) }; b.Click += (_, _) => a(); acts.Children.Add(b); }
+        var export = Menus.MoreButton(() => new object?[]
+        {
+            Menus.Item("⤓ HTML…", () => Export("html"), enabled: _report != null, tip: "Self-contained HTML report (plain file — not encrypted)"),
+            Menus.Item("⤓ Markdown…", () => Export("md"), enabled: _report != null),
+            Menus.Item("⧉ Copy Markdown", () => { if (_report != null) Menus.Clip(ReportEngine.Markdown(_report)); }, enabled: _report != null),
+            Menus.Item("⇗ Share…", Share, enabled: _report != null && ShareService.Supported, tip: "Windows Share sheet (Mail, Teams, Nearby Sharing…) with the HTML report attached — a plain copy"),
+        }, "⤓ Export ▾", "SmallButton");
+        export.ToolTip = "Save, copy or share this report";
+        export.Margin = new Thickness(6, 0, 0, 4);
+        acts.Children.Add(export);
         if (Assist.Current != null) B("✦ Discuss with AI operator", Discuss, "Open the AI operator with this report as context");
         foreach (var act in ReportAnalysis.Current?.Actions ?? Array.Empty<ReportAction>())
             B(act.Label, () => { if (_report != null) act.Run(_report); }, act.Tip);
-        B("✕ Delete", DeleteCurrent);
-        bar.Children.Add(new TextBlock { Text = "history", Style = (Style)FindResource("Label"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 6, 0) });
-        bar.Children.Add(_history);
+        B("✕ Delete", DeleteCurrent, "Delete this report from the history");
+        DockPanel.SetDock(acts, Dock.Right);
+        bar.Children.Add(acts);
+        var pick = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
+        pick.Children.Add(new TextBlock { Text = "REPORT", Style = (Style)FindResource("Label"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+        pick.Children.Add(_history);
+        bar.Children.Add(pick);
         _history.SelectionChanged += (_, _) => { if (_history.SelectedItem is HistoryRow r && r.R != _report) Show(r.R); };
 
         _scroll.Content = _result;
@@ -241,82 +254,74 @@ public sealed class ReportView : UserControl, IDisposable
 
     // ---- rendering ------------------------------------------------------------------------------------------------
 
+    private static readonly string[] SeverityOrder = { "critical", "high", "medium", "low", "info" };
+
+    // 0.6.55: the report reads as a document (ReportDoc): eyebrow, title and one meta line; health and the finding counts on
+    // one line; Summary, Findings, Next steps and Evidence as sections under a hairline; each finding separated by a rule,
+    // not boxed. Commands stay selectable with Copy / Run… beside each one.
     private void Show(ServerReport r)
     {
         _report = r;
         _result.Children.Clear();
-        var head = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
-        head.Children.Add(new TextBlock { Text = r.Title, Style = (Style)FindResource("H2") });
-        head.Children.Add(new TextBlock { Text = $"{r.Created:yyyy-MM-dd HH:mm} · since {r.Window} · {(r.AiUsed ? "rules + " + r.Engine : r.Engine)}", Style = (Style)FindResource("Hint") });
-        var health = new Border { CornerRadius = new CornerRadius(2), Padding = new Thickness(8, 2, 8, 2), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 6) };
-        health.SetResourceReference(Border.BackgroundProperty, r.Health == "critical" ? "Bad" : r.Health == "degraded" ? "Warn" : "Good");
-        health.Child = new TextBlock { Text = r.Health.ToUpperInvariant(), FontWeight = FontWeights.Bold, Foreground = Brushes.Black }.Mono();
-        head.Children.Add(health);
-        head.Children.Add(Sel(r.Summary, FontStep.Base));
-        if (r.AiNote.Length > 0) { var n = Sel(r.AiNote, FontStep.Meta); n.SetResourceReference(TextBox.ForegroundProperty, "Warn"); head.Children.Add(n); }
-        _result.Children.Add(head);
+        var page = ReportDoc.Page();
+        page.Children.Add(ReportDoc.Eyebrow(r.Hosts.Count > 1 ? "Fleet report" : r.Window.StartsWith('(') ? "Log analysis" : "Health & log report"));
+        page.Children.Add(ReportDoc.Title(r.Title));
+        page.Children.Add(ReportDoc.Meta($"{r.Created:dd MMM yyyy, HH:mm}  ·  since {r.Window}  ·  {(r.AiUsed ? "rules + " + r.Engine : r.Engine)}" + (r.Hosts.Count > 1 ? $"  ·  {r.Hosts.Count} hosts" : "")));
 
-        foreach (var f in r.Findings) _result.Children.Add(Card(r, f));
+        var glance = new WrapPanel { Margin = new Thickness(0, 16, 0, 0) };
+        glance.Children.Add(ReportDoc.Tag(r.Health, ReportDoc.HealthBrush(r.Health)));
+        var counts = ReportDoc.Counts(r.Findings.Select(f => f.Severity), SeverityOrder);
+        var c = ReportDoc.Meta(counts.Length > 0 ? counts : "no findings");
+        c.Margin = new Thickness(16, 0, 0, 0); c.VerticalAlignment = VerticalAlignment.Center;
+        glance.Children.Add(c);
+        page.Children.Add(glance);
+
+        page.Children.Add(ReportDoc.Section("Summary"));
+        page.Children.Add(ReportDoc.Para(r.Summary.Length > 0 ? r.Summary : "No summary."));
+        if (r.AiNote.Length > 0) { var n = ReportDoc.Para(r.AiNote, FontStep.Meta, "Warn"); n.Margin = new Thickness(-2, 10, 0, 0); page.Children.Add(n); }
+
+        page.Children.Add(ReportDoc.Section("Findings", r.Findings.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        if (r.Findings.Count == 0) page.Children.Add(ReportDoc.Para("Nothing needs attention.", FontStep.Base, "Muted"));
+        for (int i = 0; i < r.Findings.Count; i++)
+        {
+            if (i > 0) page.Children.Add(ReportDoc.Rule());
+            page.Children.Add(FindingBlock(r, r.Findings[i]));
+        }
+
         if (r.NextSteps.Count > 0)
         {
-            _result.Children.Add(new TextBlock { Text = "Next steps", Style = (Style)FindResource("H2"), Margin = new Thickness(0, 12, 0, 4) });
-            _result.Children.Add(Sel(string.Join("\n", r.NextSteps.Select((s, i) => $"{i + 1}. {s}")), FontStep.Control));
+            page.Children.Add(ReportDoc.Section("Next steps"));
+            page.Children.Add(ReportDoc.Numbered(r.NextSteps));
         }
-        var ev = new Expander { Header = $"Evidence digest ({r.Evidence.Count} sections)", Margin = new Thickness(0, 12, 0, 0) };
-        var evText = new TextBox { Style = (Style)FindResource("Mono"), Text = string.Join("\n\n", r.Evidence.Select(e => $"### {e.Host} · {e.Title}{(e.RawLines > 0 ? $" ({e.RawLines} lines)" : "")}{(e.Error.Length > 0 ? " — " + e.Error : "")}\n{e.Digest.TrimEnd()}")), MaxHeight = 520 };
+
+        page.Children.Add(ReportDoc.Section("Evidence", $"{r.Evidence.Count} section{(r.Evidence.Count == 1 ? "" : "s")}"));
+        var ev = new Expander { Header = "Show the evidence digest" };
+        var evText = new TextBox { Style = (Style)FindResource("Mono"), Text = string.Join("\n\n", r.Evidence.Select(e => $"### {e.Host} · {e.Title}{(e.RawLines > 0 ? $" ({e.RawLines} lines)" : "")}{(e.Error.Length > 0 ? " — " + e.Error : "")}\n{e.Digest.TrimEnd()}")), MaxHeight = 520, Margin = new Thickness(0, 8, 0, 0) };
         Menus.ForText(evText, sel => TextAiItems(sel, r.Hosts.FirstOrDefault() ?? ""));
         ev.Content = evText;
-        _result.Children.Add(ev);
+        page.Children.Add(ev);
+        _result.Children.Add(ReportDoc.Column(page));
         _scroll.ScrollToTop();
     }
 
-    private TextBox Sel(string text, FontStep size) => new TextBox()
+    private StackPanel FindingBlock(ServerReport r, Finding f)
     {
-        Text = text, IsReadOnly = true, BorderThickness = new Thickness(0), Background = Brushes.Transparent, TextWrapping = TextWrapping.Wrap, Padding = new Thickness(0),
-    }.Fs(size);
-
-    private Border Card(ServerReport r, Finding f)
-    {
-        var p = new StackPanel();
-        var title = new DockPanel();
-        var pill = new Border { CornerRadius = new CornerRadius(2), Padding = new Thickness(6, 0, 6, 0), Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
-        pill.SetResourceReference(Border.BackgroundProperty, SevBrush(f.Severity));
-        pill.Child = new TextBlock { Text = f.Severity.ToUpperInvariant(), FontWeight = FontWeights.Bold, Foreground = Brushes.Black }.Fs(FontStep.Micro).Mono();
-        var src = new TextBlock { Text = (r.Hosts.Count > 1 ? f.Host + " · " : "") + f.Source, Style = (Style)FindResource("Hint"), VerticalAlignment = VerticalAlignment.Center };
-        DockPanel.SetDock(pill, Dock.Left); DockPanel.SetDock(src, Dock.Right);
-        title.Children.Add(pill); title.Children.Add(src);
-        title.Children.Add(new TextBlock { Text = f.Title, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap }.Fs(FontStep.Base));
-        p.Children.Add(title);
-        if (f.Detail.Length > 0) p.Children.Add(Sel(f.Detail, FontStep.Body));
-        if (f.Evidence.Length > 0) { var e = Sel(f.Evidence, FontStep.Small); e.Mono(); e.SetResourceReference(TextBox.ForegroundProperty, "Muted"); p.Children.Add(e); }
-        if (f.Recommendation.Length > 0) { var rec = Sel("→ " + f.Recommendation, FontStep.Body); rec.Margin = new Thickness(0, 4, 0, 0); p.Children.Add(rec); }
-        foreach (var c in f.Commands)
+        var p = new StackPanel { Background = Brushes.Transparent };   // hit-testable, so the right-click menu works between the lines
+        var source = (r.Hosts.Count > 1 ? f.Host + "  ·  " : "") + (f.Source == "ai" ? "AI analysis" : f.Source);
+        p.Children.Add(ReportDoc.FindingHead(f.Severity, ReportDoc.SeverityBrush(f.Severity), f.Title, source));
+        if (f.Detail.Length > 0) p.Children.Add(ReportDoc.Para(f.Detail));
+        if (f.Evidence.Length > 0) p.Children.Add(ReportDoc.Evidence(f.Evidence));
+        if (f.Recommendation.Length > 0)
         {
-            var row = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
-            var copy = new Button { Content = "Copy", Style = (Style)FindResource("SmallButton") };
-            var cmd = c;
-            copy.Click += (_, _) => Menus.Clip(cmd);
-            DockPanel.SetDock(copy, Dock.Right);
-            // Server commands run over SSH after approval; this PC's suggestions are PowerShell to copy — the report never runs anything locally.
-            if (!LocalReport.IsLocal(f.Host))
-            {
-                var run = new Button { Content = "Run…", Style = (Style)FindResource("SmallButton"), ToolTip = "Shows the exact command and runs it only if you approve" };
-                run.Click += async (_, _) => await RunSuggestedAsync(f, cmd);
-                DockPanel.SetDock(run, Dock.Right);
-                row.Children.Add(run);
-            }
-            row.Children.Add(copy);
-            var t = Sel("$ " + c, FontStep.Meta); t.Mono(); t.SetResourceReference(TextBox.ForegroundProperty, "Accent");
-            row.Children.Add(t);
-            p.Children.Add(row);
+            p.Children.Add(ReportDoc.Label("Recommendation", 14));
+            p.Children.Add(ReportDoc.Para(f.Recommendation));
         }
-        var card = new Border { Style = (Style)FindResource("Card"), Child = p, Margin = new Thickness(0, 0, 0, 8), BorderThickness = new Thickness(3, 1, 1, 1) };
-        card.SetResourceReference(Border.BorderBrushProperty, SevBrush(f.Severity));
-        Menus.Attach(card, () => ReportMenu(f));
-        return card;
+        // Server commands run over SSH after approval; this PC's suggestions are PowerShell to copy — the report never runs anything locally.
+        if (f.Commands.Count > 0)
+            p.Children.Add(ReportDoc.Commands(f.Commands, LocalReport.IsLocal(f.Host) ? null : cmd => RunSuggestedAsync(f, cmd), LocalReport.IsLocal(f.Host) ? "PS>" : "$"));
+        Menus.Attach(p, () => ReportMenu(f));
+        return p;
     }
-
-    private static string SevBrush(string s) => s switch { "critical" => "Bad", "high" => "Bad", "medium" => "Warn", "low" => "Accent", _ => "Line" };
 
     private IEnumerable<object?> ReportMenu(Finding? f)
     {
@@ -344,6 +349,15 @@ public sealed class ReportView : UserControl, IDisposable
             });
             yield return Menus.Sep();
         }
+        // The report-wide rows: flat on the page's own menu, one "This report" group under a finding's menu (which would
+        // otherwise pass Menus.GroupThreshold and fail the menu-groups self-test).
+        var whole = ReportItems().ToArray();
+        if (f != null) yield return Menus.Group("This report", whole);
+        else foreach (var i in whole) yield return i;
+    }
+
+    private IEnumerable<object?> ReportItems()
+    {
         yield return Menus.Item("Run report again", () => _ = RunAsync(), enabled: _cts == null);
         yield return Menus.Item("Export HTML…", () => Export("html"), enabled: _report != null);
         yield return Menus.Item("Export Markdown…", () => Export("md"), enabled: _report != null);

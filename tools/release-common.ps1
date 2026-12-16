@@ -182,7 +182,8 @@ function Get-ReleaseHosts {
     $p = Join-Path $env:USERPROFILE '.darkcipher\release-hosts.json'
     if (-not (Test-Path $p)) { throw "remote guard: $p is missing (the gateway origin and the decommissioned servers; private, never in git)" }
     $h = [IO.File]::ReadAllText($p) | ConvertFrom-Json
-    if (-not $h.gatewayHost -or -not $h.gatewayHome -or -not @($h.forbiddenHosts).Count) { throw "remote guard: $p needs gatewayHost, gatewayHome and forbiddenHosts" }
+    if (-not @($h.forbiddenHosts).Count) { throw "remote guard: $p needs forbiddenHosts" }
+    if ((Get-BuildOrigin).Kind -eq 'gateway' -and (-not $h.gatewayHost -or -not $h.gatewayHome)) { throw "remote guard: $p needs gatewayHost and gatewayHome (release.json buildOrigin is the gateway)" }
     [pscustomobject]@{ GatewayHost = "$($h.gatewayHost)"; GatewayHome = "$($h.gatewayHome)".TrimEnd('/'); Forbidden = @($h.forbiddenHosts | ForEach-Object { "$_" }) }
 }
 # Mojibake: UTF-8 read as Windows-1252/Latin-1 (e.g. U+00C2 U+00B7, U+00E2 U+20AC U+00A6). Written with escapes: this file stays ASCII.
@@ -207,9 +208,28 @@ function Assert-NoHold([string]$What) {
     if ($h) { throw "hold guard: $What refused - the pipeline is on hold ($h). Nothing was built, bumped or published. Remove the hold when the go is given" }
 }
 
+# --- build origin -------------------------------------------------------------------------------------------------------
+# Where release builds are cloned from (release.json "buildOrigin"). "gateway" (the default when the key is absent): the
+# gateway server's bare repo named in release-hosts.json. "sibling" (DarkCipher0x, 2026-11-17: the gateway server no
+# longer exists; STREAM-PC is the main development machine): the canonical repo on this PC, a local folder of exactly
+# this name. Only a plain folder name is accepted (no path, so no user folder in git), and only a local drive path
+# matches it (never a share or a URL).
+function Get-BuildOrigin {
+    $o = (Get-ReleaseConfig).buildOrigin
+    if (-not $o -or "$($o.kind)" -eq 'gateway') { return [pscustomobject]@{ Kind = 'gateway'; Folder = $null } }
+    if ("$($o.kind)" -ne 'sibling' -or "$($o.folder)" -notmatch '^[A-Za-z0-9._-]{1,80}$') { throw "remote guard: release.json buildOrigin must be { kind: gateway } or { kind: sibling, folder: <plain folder name> }" }
+    [pscustomobject]@{ Kind = 'sibling'; Folder = "$($o.folder)" }
+}
+
 # --- remote guard -------------------------------------------------------------------------------------------------------
-# The gateway origin: <gatewayHome>/git/<repo>.git, locally or over ssh on <gatewayHost> (scp-style or ssh://).
+# The build origin: the gateway's <gatewayHome>/git/<repo>.git, locally or over ssh on <gatewayHost> (scp-style or
+# ssh://); or, with buildOrigin "sibling", a local repository folder of that name on a drive of this PC.
 function Test-GatewayRemoteUrl([string]$Url, [string]$Repo) {
+    $bo = Get-BuildOrigin
+    if ($bo.Kind -eq 'sibling') {
+        $u = ($Url.Trim() -replace '/', '\').TrimEnd('\')
+        return ($u -match '^[A-Za-z]:\\' -and (Split-Path $u -Leaf) -ieq $bo.Folder -and (Test-Path -LiteralPath (Join-Path $u '.git')))
+    }
     $h = Get-ReleaseHosts
     $r = [regex]::Escape($Repo); $g = [regex]::Escape($h.GatewayHost); $hm = [regex]::Escape($h.GatewayHome)
     $Url -match "^(?:$hm/git/$r\.git|[A-Za-z0-9._-]+@$g(?:\.[A-Za-z0-9.-]+)?:(?:$hm/|~/)?git/$r\.git|ssh://[A-Za-z0-9._-]+@$g(?:\.[A-Za-z0-9.-]+)?(?::\d+)?$hm/git/$r\.git)/?$"
@@ -242,10 +262,10 @@ function Assert-CleanCheckout([string]$RepoDir = $ReleaseRoot) {
     $ignored = @(& $ReleaseGit -C $RepoDir ls-files --others --ignored --exclude-standard --directory | Where-Object { $_ -and $_ -notmatch '^tools/[^/]+\.local\.txt$' })
     if ($ignored.Count) { throw "clean-clone guard: $RepoDir holds build output or ignored files ($(($ignored | Select-Object -First 5) -join ', ')). Build from a fresh clone" }
     & $ReleaseGit -C $RepoDir fetch -q $remote
-    if ($LASTEXITCODE) { throw "clean-clone guard: cannot fetch the gateway remote '$remote'" }
+    if ($LASTEXITCODE) { throw "clean-clone guard: cannot fetch the build origin remote '$remote'" }
     $head = (& $ReleaseGit -C $RepoDir rev-parse HEAD).Trim()
     $on = @(& $ReleaseGit -C $RepoDir branch -r --contains $head --list "$remote/*")
-    if (-not $on.Count) { throw "clean-clone guard: HEAD $head is not on the gateway remote '$remote': push the release commit to the gateway origin first" }
+    if (-not $on.Count) { throw "clean-clone guard: HEAD $head is not on the build origin remote '$remote': commit the release to the build origin (release.json buildOrigin) first" }
     $head
 }
 

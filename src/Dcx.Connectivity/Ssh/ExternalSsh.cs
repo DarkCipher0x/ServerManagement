@@ -25,8 +25,32 @@ public static class ExternalSsh
         LaunchNow(host);
     }
 
+    /// <summary>Why a host can't go on an OpenSSH command line, or null. A user name or address starting with '-' would be
+    /// read by ssh as an option (-oProxyCommand=… runs a program), and host data can come from a shared library, an
+    /// import or an add-on.</summary>
+    public static string? Problem(HostEntry h)
+    {
+        static bool Bad(string v) => v.StartsWith('-') || v.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c is '"' or '\'' or '`' or ';' or '&' or '|' or '<' or '>');
+        // 2026-11-28 review: ',' separates jump hosts in ssh -J, and '@' splits user from host, so neither belongs in an address;
+        // a user name may hold '@' (user@domain: ssh splits at the last one) but not ','.
+        if (h.Address.Length == 0 || Bad(h.Address) || h.Address.IndexOfAny(new[] { ',', '@' }) >= 0) return $"the address of “{h.Display}” can't go on an ssh command line";
+        if (Bad(h.Username) || h.Username.Contains(',')) return $"the user name of “{h.Display}” can't go on an ssh command line";
+        return null;
+    }
+
+    /// <summary>ssh -J's [user@]host[:port]: no "@" without a user name, an IPv6 address in brackets (2026-11-28 review).</summary>
+    public static string JumpSpec(HostEntry jump) =>
+        (jump.Username.Length > 0 ? jump.Username + "@" : "") + (jump.Address.Contains(':') ? $"[{jump.Address}]" : jump.Address) + ":" + jump.Port;
+
     private static void LaunchNow(HostEntry host)
     {
+        var jumpHost = AppData.Current.FindHost(host.JumpHostId);
+        if ((Problem(host) ?? (jumpHost != null ? Problem(jumpHost) : null)) is { } why)
+        {
+            Ui.Dialogs.Info("External terminal", char.ToUpper(why[0]) + why[1..] + ". Fix it in the host's settings, or use the built-in terminal.");
+            AuditLog.Write("you", host.Display, "external OpenSSH terminal refused", why);
+            return;
+        }
         var ssh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "OpenSSH", "ssh.exe");
         if (!File.Exists(ssh)) ssh = "ssh.exe";
         var args = new List<string> { "-p", host.Port.ToString() };
@@ -43,16 +67,18 @@ public static class ExternalSsh
             KeyTools.ExportPrivateKey(key, tempKey);
             args.AddRange(new[] { "-i", tempKey, "-o", "IdentitiesOnly=yes" });
         }
-        if (AppData.Current.FindHost(host.JumpHostId) is { } jump)
-            args.AddRange(new[] { "-J", $"{jump.Username}@{jump.Address}:{jump.Port}" });
-        args.Add($"{host.Username}@{host.Address}");
+        if (jumpHost is { } jump)
+            args.AddRange(new[] { "-J", JumpSpec(jump) });
+        args.Add("--");   // the destination is never an option
+        args.Add(host.Username.Length > 0 ? $"{host.Username}@{host.Address}" : host.Address);
 
         var wt = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps", "wt.exe");
         ProcessStartInfo psi;
         if (File.Exists(wt))
         {
             psi = new ProcessStartInfo(wt) { UseShellExecute = false };
-            foreach (var a in new[] { "new-tab", "--title", host.Display, ssh }.Concat(args)) psi.ArgumentList.Add(a);
+            // wt splits its own command line at every ';' (even inside quotes): "\;" keeps one in the title.
+            foreach (var a in new[] { "new-tab", "--title", host.Display.Replace(";", "\\;"), ssh }.Concat(args)) psi.ArgumentList.Add(a);
         }
         else
         {

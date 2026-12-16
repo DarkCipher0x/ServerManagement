@@ -59,7 +59,7 @@ Assert-ReleaseRemotes | Out-Null             # first: no remote on a decommissio
 & "$PSScriptRoot\tools\write-readme-version.ps1" -Version $baseVersion
 & "$PSScriptRoot\tools\write-tree.ps1" | Out-Null
 $stale = @(& $ReleaseGit -C $PSScriptRoot status --porcelain -- README.md docs/PROJECT-TREE.generated.md)
-if ($stale.Count) { throw "generated files are out of date ($(($stale | ForEach-Object { $_.Trim() }) -join ', ')): commit them, push to the gateway origin and build from a fresh clone" }
+if ($stale.Count) { throw "generated files are out of date ($(($stale | ForEach-Object { $_.Trim() }) -join ', ')): commit them to the build origin and build from a fresh clone" }
 # The privacy scan's private term list is never in git: fetched from the main working clone. Without it, no build.
 $termsFile = Join-Path $PSScriptRoot 'tools\privacy-terms.local.txt'
 if (-not (Test-Path $termsFile)) {
@@ -122,8 +122,9 @@ if ($wp.ExitCode -ne 0 -or -not (Test-Path "$warm\policy\DarkCipherServerManagem
 Add-PipelineStep $version 'warm-up' ("windowless launch (--export-policy-templates, scratch data folder) in {0:N0} ms" -f $sw.ElapsedMilliseconds)
 $p = Start-Process $exe.FullName -ArgumentList '--selftest', "$tmp\report.txt" -PassThru
 $null = $p.Handle   # keep the handle, or Windows PowerShell can lose the real exit code
-# The full suite takes about 5 minutes since s30 (stability tests); allow 10.
-if (-not $p.WaitForExit(600000)) { $p | Stop-Process -Force; throw 'self-test timed out' }
+# The full suite took about 5 minutes after s30 (stability tests) and about 10.5 minutes in 0.6.55 (ADR-132's
+# per-port portal views are checked at fake servers); allow 20.
+if (-not $p.WaitForExit(1200000)) { $p | Stop-Process -Force; throw 'self-test timed out' }
 Get-Content "$tmp\report.txt" -Encoding UTF8 | Select-Object -First 1
 if ($p.ExitCode -ne 0) { Get-Content "$tmp\report.txt" -Encoding UTF8 | Select-String 'FAIL '; Remove-Item Env:\DCX_DATA_DIR; Remove-Item Env:\DCX_AI_FEATURES; throw 'self-test failed' }
 $env:DCX_DATA_DIR = Join-Path $tmp 'data-ai-off'

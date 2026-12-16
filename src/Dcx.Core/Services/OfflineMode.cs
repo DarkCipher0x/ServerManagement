@@ -210,6 +210,23 @@ public static class Offline
     public static string HostOf(string hostOrUrl) =>
         hostOrUrl.Contains("://") && Uri.TryCreate(hostOrUrl.Trim(), UriKind.Absolute, out var u) && u.Host.Length > 0 ? u.Host : hostOrUrl.Trim();
 
+    /// <summary>The targets of a scan that offline mode allows, each decided by the full rule (a name is resolved and kept
+    /// only when every address is private or approved); each refusal is recorded and audited like any other block. All of
+    /// them when offline mode is off. 2026-12 sweep: scans checked only their first target, so a LAN address followed by a
+    /// public name or address was scanned in offline mode.</summary>
+    public static async Task<List<string>> AllowedTargetsAsync(IEnumerable<string> hosts, string purpose, CancellationToken ct = default)
+    {
+        var list = hosts.ToList();
+        if (!On) return list;
+        var ok = new List<string>(list.Count);
+        foreach (var h in list)
+        {
+            var d = await DecideAsync(h, ct);
+            if (d.Allowed) ok.Add(h); else Block(h, purpose, d.Reason);
+        }
+        return ok;
+    }
+
     /// <summary>Throws <see cref="OfflineBlockedException"/> when offline mode refuses the destination.</summary>
     public static async Task EnforceAsync(string hostOrUrl, string purpose, CancellationToken ct = default)
     {

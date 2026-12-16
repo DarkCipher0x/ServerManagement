@@ -114,9 +114,16 @@ public static partial class SelfTest
             var nv = NotesView.Current ?? throw new Exception("notes view");
             nv.Open(n1); await Settle(200);
             nv.TestType("\n[autosave probe] 7f3a");
-            await Settle(1800);
-            Notes.NoteStore.Reset();
-            if (Notes.NoteStore.Find(n1.Id)?.Body.Contains("[autosave probe] 7f3a") != true) throw new Exception("autosave did not reach disk");
+            // Autosave is a 1.2 s Background-priority timer: on a busy run it fires later than a fixed wait allowed (the
+            // occasional "autosave did not reach disk"). Look for it on disk for up to 8 s.
+            bool saved = false;
+            for (int t = 0; t < 16 && !saved; t++)
+            {
+                await Settle(t == 0 ? 1500 : 500);
+                Notes.NoteStore.Reset();
+                saved = Notes.NoteStore.Find(n1.Id)?.Body.Contains("[autosave probe] 7f3a") == true;
+            }
+            if (!saved) throw new Exception("autosave did not reach disk within 8 s");
             nv.Refresh(); nv.Open(Notes.NoteStore.Find(n1.Id)!); await Settle(400);
             var shots = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(reportPath)!, "shots")).FullName;
             Snap(main, Path.Combine(shots, "notes.png"));

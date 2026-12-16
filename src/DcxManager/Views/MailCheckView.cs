@@ -1,7 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Data;
 using DcxManager.Mail;
 using DcxManager.Services;
 
@@ -57,16 +56,7 @@ public sealed class MailCheckView : UserControl
         DockPanel.SetDock(bottom, Dock.Bottom);
         root.Children.Add(bottom);
 
-        var list = new ListView { ItemsSource = _findings };
-        var gv = new GridView();
-        void Col(string h, string p, double w) => gv.Columns.Add(new GridViewColumn { Header = h, Width = w, DisplayMemberBinding = new Binding(p) });
-        Col("", "Glyph", 30); Col("Area", "Area", 110); Col("Finding", "Text", 520); Col("What to do", "Fix", 380);
-        list.View = gv;
-        Menus.ForList(list, this, () => list.SelectedItem is not MailFinding f ? Array.Empty<object?>() : new object?[]
-        {
-            Menus.Item("Copy", () => Menus.Clip($"{f.Glyph} {f.Area}: {f.Text}" + (f.Fix != null ? $" — {f.Fix}" : ""))),
-            Menus.Item("Copy the fix", () => Menus.Clip(f.Fix ?? ""), enabled: f.Fix != null),
-        });
+        var list = Toolbox.ToolboxUi.Findings(_findings, this);   // 0.6.55: the same document style as the reports
         root.Children.Add(list);
         Content = root;
     }

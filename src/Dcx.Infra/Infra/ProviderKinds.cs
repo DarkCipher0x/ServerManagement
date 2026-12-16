@@ -36,7 +36,7 @@ public sealed record ProviderKind(
 public static class ProviderKinds
 {
     /// <summary>The kinds described this way (the older kinds still have their own branches in the screen).</summary>
-    public static readonly IReadOnlyList<ProviderKind> All = [RedfishProvider.Descriptor, GreenLakeProvider.Descriptor, SophosCentralProvider.Descriptor];
+    public static readonly IReadOnlyList<ProviderKind> All = [RedfishProvider.Descriptor, GreenLakeProvider.Descriptor, SophosCentralProvider.Descriptor, Aap.AapProvider.Descriptor];
 
     public static ProviderKind? Find(string kind) => All.FirstOrDefault(k => k.Kind == kind);
 

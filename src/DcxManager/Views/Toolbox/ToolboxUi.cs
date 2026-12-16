@@ -1,7 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Data;
 using DcxManager.Mail;
 using DcxManager.Services;
 
@@ -81,20 +80,89 @@ internal static class ToolboxUi
         return Redaction.Mask((r.Output + (r.Error.Length > 0 ? "\n" + r.Error : "")).Trim());
     }
 
-    public static ListView Findings(ObservableCollection<MailFinding> src, FrameworkElement scope)
+    /// <summary>The findings of a check as a document (0.6.55, the report style in <see cref="ReportDoc"/>): problems and
+    /// warnings first as full entries (status word, area, what was found, what to do with Copy), then the passed checks as
+    /// compact lines. Rebuilt whenever the collection changes; right-click copies one finding, its fix, or all of them.</summary>
+    public static FrameworkElement Findings(ObservableCollection<MailFinding> src, FrameworkElement scope)
     {
-        var list = new ListView { ItemsSource = src };
-        var gv = new GridView();
-        void Col(string h, string p, double w) => gv.Columns.Add(new GridViewColumn { Header = h, Width = w, DisplayMemberBinding = new Binding(p) });
-        Col("", "Glyph", 30); Col("Area", "Area", 120); Col("Finding", "Text", 560); Col("What to do", "Fix", 380);
-        list.View = gv;
-        Menus.ForList(list, scope, () => new object?[]
+        var page = ReportDoc.Page();
+        page.Margin = new Thickness(2, 6, 20, 24);
+        var scroll = new ScrollViewer { Content = ReportDoc.Column(page), VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        IEnumerable<object?> All() => new object?[] { Menus.Item("Copy all findings", () => Menus.Clip(string.Join("\n", src.Select(Line))), enabled: src.Count > 0) };
+        Menus.Attach(scroll, All);
+        void Build()
         {
-            list.SelectedItem is MailFinding f ? Menus.Item("Copy", () => Menus.Clip(Line(f))) : null,
-            list.SelectedItem is MailFinding f2 && f2.Fix != null ? Menus.Item("Copy the fix", () => Menus.Clip(f2.Fix!)) : null,
-            Menus.Item("Copy all findings", () => Menus.Clip(string.Join("\n", src.Select(Line))), enabled: src.Count > 0),
-        });
-        return list;
+            page.Children.Clear();
+            if (src.Count == 0) { page.Children.Add(ReportDoc.Para("No findings yet. Run a check above.", FontStep.Base, "Muted")); return; }
+            var issues = src.Where(f => f.Level is "bad" or "warn").OrderBy(f => f.Level == "bad" ? 0 : 1).ToList();
+            var rest = src.Where(f => f.Level is not ("bad" or "warn")).ToList();
+            var glance = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
+            glance.Children.Add(ReportDoc.Tag(issues.Count == 0 ? "all good" : issues.Any(f => f.Level == "bad") ? "problems" : "warnings", issues.Count == 0 ? "Good" : issues.Any(f => f.Level == "bad") ? "Bad" : "Warn"));
+            var v = ReportDoc.Meta(Verdict(src)); v.Margin = new Thickness(16, 0, 0, 0); v.VerticalAlignment = VerticalAlignment.Center;
+            glance.Children.Add(v);
+            page.Children.Add(glance);
+            if (issues.Count > 0)
+            {
+                page.Children.Add(ReportDoc.Section("Needs attention", issues.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                for (int i = 0; i < issues.Count; i++)
+                {
+                    var f = issues[i];
+                    if (i > 0) page.Children.Add(ReportDoc.Rule(16, 16));
+                    var p = new StackPanel { Background = System.Windows.Media.Brushes.Transparent };
+                    p.Children.Add(ReportDoc.FindingHead(f.Level == "bad" ? "problem" : "warning", f.Level == "bad" ? "Bad" : "Warn", f.Area, null));
+                    p.Children.Add(ReportDoc.Para(f.Text));
+                    if (f.Fix != null)
+                    {
+                        p.Children.Add(ReportDoc.Label("What to do", 12));
+                        p.Children.Add(ReportDoc.Para(f.Fix));
+                        var copy = ReportDoc.Link("Copy the fix"); copy.HorizontalAlignment = HorizontalAlignment.Left; copy.Margin = new Thickness(-6, 4, 0, 0);
+                        var fix = f.Fix; copy.Click += (_, _) => Menus.Clip(fix);
+                        p.Children.Add(copy);
+                    }
+                    Menus.Attach(p, () => Items(f).Concat(All()));
+                    page.Children.Add(p);
+                }
+            }
+            if (rest.Count > 0)
+            {
+                page.Children.Add(ReportDoc.Section(issues.Count > 0 ? "Passed and informational" : "Checks", rest.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                var g = new Grid();
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                for (int i = 0; i < rest.Count; i++)
+                {
+                    var f = rest[i];
+                    g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                    var tag = ReportDoc.Tag(f.Level == "good" ? "ok" : "info", f.Level == "good" ? "Good" : "Unknown"); tag.VerticalAlignment = VerticalAlignment.Top; tag.Margin = new Thickness(0, 2, 16, 8);
+                    var area = new TextBlock { Text = f.Area, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 16, 8) }.Fs(FontStep.Base);
+                    area.SetResourceReference(TextBlock.ForegroundProperty, "FgStrong");
+                    var text = ReportDoc.Para(f.Text + (f.Fix != null ? "\n" + f.Fix : "")); text.Margin = new Thickness(-2, 0, 0, 8);
+                    Grid.SetRow(tag, i); Grid.SetRow(area, i); Grid.SetColumn(area, 1); Grid.SetRow(text, i); Grid.SetColumn(text, 2);
+                    var item = f;
+                    Menus.Attach(text, () => Items(item).Concat(All()));
+                    g.Children.Add(tag); g.Children.Add(area); g.Children.Add(text);
+                }
+                page.Children.Add(g);
+            }
+        }
+        static IEnumerable<object?> Items(MailFinding f) => new object?[]
+        {
+            Menus.Item("Copy", () => Menus.Clip(Line(f))),
+            f.Fix != null ? Menus.Item("Copy the fix", () => Menus.Clip(f.Fix!)) : null,
+            Menus.Sep(),
+        };
+        Build();
+        // A check adds its findings one at a time: rebuild once per burst, not once per finding. The collection belongs to
+        // the same view (scope), so the handler never outlives this panel.
+        bool pending = false;
+        src.CollectionChanged += (_, _) =>
+        {
+            if (pending) return;
+            pending = true;
+            scope.Dispatcher.BeginInvoke(() => { pending = false; Build(); }, System.Windows.Threading.DispatcherPriority.Background);
+        };
+        return scroll;
     }
 
     public static string Line(MailFinding f) => $"{f.Glyph} {f.Area}: {f.Text}" + (f.Fix != null ? $" — {f.Fix}" : "");

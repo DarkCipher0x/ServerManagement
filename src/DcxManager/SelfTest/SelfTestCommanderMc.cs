@@ -29,6 +29,11 @@ public static class CommanderMcTests
             if (cmd != "wc -l 'it'\\''s here.txt' 'it'\\''s here.txt' && cd '/tmp'; echo 100%") throw new Exception("expand: " + cmd);
             if (McTools.Expand("cat %f", "/srv", new FsItem { Name = "a\nrm -rf /", FullPath = "/x" }, [], "/", null, out var why) != null || why == null) throw new Exception("a line break in a name wasn't refused");
             if (McTools.Expand("diff %f %F", "/srv", cur, [], "/", null, out _) != null) throw new Exception("%F without a file");
+            // 2026-12 sweep: a name starting with "-" can't become an option on a server; on this PC (PowerShell) a quote in a
+            // name can't end the string (POSIX quoting let "x'; calc; '" run calc there).
+            if (McTools.Expand("ls %f", "/srv", new FsItem { Name = "-la x", FullPath = "/srv/-la x" }, [], "/", null, out _) != "ls './-la x'") throw new Exception("dash name");
+            var psCmd = McTools.Expand("Get-Item %f %d", @"C:\data", new FsItem { Name = "x’; calc; '", FullPath = @"C:\data\x" }, [], @"C:\", null, out _, powerShell: true);
+            if (psCmd != @"Get-Item 'x’’; calc; ''' 'C:\data'") throw new Exception("PowerShell quoting: " + psCmd);
             var find = McTools.FindCommand("/var/log", "*.log", "error; rm -rf /");
             if (!find.Contains("-iname '*.log'") || !find.Contains("-- 'error; rm -rf /'") || !find.StartsWith("find '/var/log'")) throw new Exception("find: " + find);
             if (McTools.ParseDu("4096\t/srv/a\n123\t/srv/b c\n").GetValueOrDefault("/srv/b c") != 123) throw new Exception("du parse");

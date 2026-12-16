@@ -181,6 +181,7 @@ public static partial class TerminalBridge
     public static string? WhyNotAuto(TerminalTarget t, RiskAssessment risk)
     {
         if (!AppSettings.Current.AiAutoRunReadOnlyTarget) return "auto-run of read-only commands is off";
+        if (risk.Network) return "it can reach the network";   // ADR-128: before the level, so the review says why
         if (risk.Level != RiskLevel.ReadOnly) return $"it is {risk.Label}";
         if (risk.Interactive) return "it starts an interactive program";
         if (risk.Endless) return "it keeps running until stopped";

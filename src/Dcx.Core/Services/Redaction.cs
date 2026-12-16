@@ -10,7 +10,7 @@ namespace DcxManager.Services;
 public static class Redaction
 {
     private static readonly Regex SecretPath = new(
-        @"(^|[/\\])(\.ssh[/\\]|\.gnupg[/\\]|\.aws[/\\]|\.azure[/\\]|\.kube[/\\]config|\.docker[/\\]config\.json|id_(rsa|dsa|ecdsa|ed25519)(\.|$)|shadow-?$|gshadow-?$|\.env(\.|$)|\.netrc$|\.pgpass$|credentials(\.json)?$|.*\.(pem|key|pfx|p12|kdbx|ppk|jks|keystore)$)",
+        @"(^|[/\\])(\.ssh[/\\]|\.gnupg[/\\]|\.aws[/\\]|\.azure[/\\]|\.kube[/\\]config|\.docker[/\\]config\.json|id_(rsa|dsa|ecdsa|ed25519)(\.|$)|shadow-?$|gshadow-?$|\.env(\.|$)|\.netrc$|ssh_host_[a-z0-9]+_key$|wireguard[/\\]|wp-config\.php$|\.my\.cnf$|debian\.cnf$|\.pgpass$|credentials(\.json)?$|.*\.(pem|key|pfx|p12|kdbx|ppk|jks|keystore)$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     /// <summary>Paths that look like keys, credentials or password files: the operator never reads them, transfers flag

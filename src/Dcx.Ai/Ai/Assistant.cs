@@ -61,7 +61,9 @@ public sealed class Assistant
     {
         var hosts = AppData.Current.Hosts;
         var sb = new StringBuilder(Instructions);
-        sb.AppendLine($"Saved hosts ({hosts.Count}): " + (hosts.Count == 0 ? "none" : string.Join("; ", hosts.Take(60).Select(h => $"{h.Display} [{h.Group}] {h.Endpoint}")) + (hosts.Count > 60 ? $"; …{hosts.Count - 60} more (list_hosts)" : "")));
+        // Names and folders only (docs/SECURITY.md "context = names only"): this goes with every question, to a cloud engine
+        // too, and is not masked. Addresses and user names come from list_hosts when the model needs them.
+        sb.AppendLine($"Saved hosts ({hosts.Count}, names only; list_hosts for addresses): " + (hosts.Count == 0 ? "none" : string.Join("; ", hosts.Take(60).Select(h => $"{h.Display} [{h.Group}]")) + (hosts.Count > 60 ? $"; …{hosts.Count - 60} more (list_hosts)" : "")));
         var clouds = CloudProviders.All.Where(p => p.ActiveAccount != null).Select(p => p.Id).ToList();
         sb.AppendLine(clouds.Count > 0 ? $"Connected cloud accounts: {string.Join(", ", clouds)} (use cloud_list_instances / cloud_instance_action / cloud_list / cloud_action; vultr_* tools for Vultr-only API reads)." : "No cloud account is connected.");
         return sb.ToString();

@@ -216,6 +216,19 @@ public static partial class SelfTest
         }
         catch (Exception ex) { Fail("RDP file", ex); }
 
+        // External OpenSSH terminal (2026-11-28 review): host fields that ssh or ssh -J would read as options, extra hops or a
+        // different user are refused; the -J spec has no '@' without a user and brackets an IPv6 address.
+        try
+        {
+            HostEntry Eh(string addr, string user) => new() { Name = "ext-ssh", Address = addr, Username = user, Port = 22 };
+            foreach (var (addr, user) in new[] { ("-oProxyCommand=x", "u"), ("a.test", "-l"), ("a.test,b.test", "u"), ("u2@a.test", "u"), ("a.test", "u,v"), ("a.test", "u v"), ("a&b.test", "u") })
+                if (Ssh.ExternalSsh.Problem(Eh(addr, user)) == null) throw new Exception($"accepted: {user} @ {addr}");
+            if (Ssh.ExternalSsh.Problem(Eh("a.test", "admin@corp.example")) != null || Ssh.ExternalSsh.Problem(Eh("2001:db8::5", "")) != null) throw new Exception("a valid host was refused");
+            if (Ssh.ExternalSsh.JumpSpec(Eh("jump.test", "")) != "jump.test:22" || Ssh.ExternalSsh.JumpSpec(Eh("2001:db8::5", "ops")) != "ops@[2001:db8::5]:22") throw new Exception("jump spec: " + Ssh.ExternalSsh.JumpSpec(Eh("jump.test", "")));
+            Ok("external OpenSSH terminal: options, extra -J hops (','), a second '@' in the address and shell characters refused; user@domain kept; -J without a user has no '@', IPv6 in brackets");
+        }
+        catch (Exception ex) { Fail("external OpenSSH terminal", ex); }
+
         // Sync-folder detection: explicit roots, nesting, siblings with a shared prefix, junctions into a root, UNC paths.
         try
         {

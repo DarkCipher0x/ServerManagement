@@ -1,4 +1,4 @@
-param([string]$Exe, [string]$Scratch, [int]$Minutes = 10, [switch]$AiOff, [switch]$ChatOn, [switch]$StreamOn, [string[]]$Addon)
+param([string]$Exe, [string]$Scratch, [int]$Minutes = 20, [switch]$AiOff, [switch]$ChatOn, [switch]$StreamOn, [string[]]$Addon)
 $ErrorActionPreference = 'Stop'
 Add-Type @"
 using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;

@@ -54,10 +54,15 @@ public static class McTools
     /// %f current file name, %F the other pane's current file, %d this folder, %D the other pane's folder,
     /// %s the selected names (or the current one), %t the selected names only, %% a percent sign.
     /// Every value is shell-quoted; names with a line break are refused.
+    /// 2026-12 sweep: on this PC the command runs in PowerShell, where POSIX quoting ('it'\''s') breaks out at a quote in a
+    /// file name (a name like <c>x'; calc; '</c> ran calc), so <paramref name="powerShell"/> quotes for PowerShell instead.
+    /// On a server a name starting with "-" goes in as "./-name", so it can't be read as an option.
     /// </summary>
-    public static string? Expand(string template, string dir, FsItem? current, IReadOnlyList<FsItem> selected, string otherDir, FsItem? otherCurrent, out string? why)
+    public static string? Expand(string template, string dir, FsItem? current, IReadOnlyList<FsItem> selected, string otherDir, FsItem? otherCurrent, out string? why, bool powerShell = false)
     {
         why = null;
+        Func<string, string> qPath = powerShell ? Services.SnippetVariables.PowerShellQuoted : RemoteExec.Quote;
+        string qName(string n) => powerShell ? Services.SnippetVariables.PowerShellQuoted(n) : RemoteExec.Quote(n.StartsWith('-') ? "./" + n : n);
         var all = selected.Concat(current != null ? new[] { current } : []).Concat(otherCurrent != null ? new[] { otherCurrent } : []).Select(i => i.Name).Append(dir).Append(otherDir);
         if (all.Any(n => n.Contains('\n') || n.Contains('\r') || n.Contains('\0'))) { why = "a name contains a line break"; return null; }
         var sb = new StringBuilder();
@@ -68,15 +73,15 @@ public static class McTools
             switch (m)
             {
                 case '%': sb.Append('%'); break;
-                case 'f': if (current == null) { why = "%f needs a current file"; return null; } sb.Append(RemoteExec.Quote(current.Name)); break;
-                case 'F': if (otherCurrent == null) { why = "%F needs a current file in the other pane"; return null; } sb.Append(RemoteExec.Quote(otherCurrent.Name)); break;
-                case 'd': sb.Append(RemoteExec.Quote(dir)); break;
-                case 'D': sb.Append(RemoteExec.Quote(otherDir)); break;
+                case 'f': if (current == null) { why = "%f needs a current file"; return null; } sb.Append(qName(current.Name)); break;
+                case 'F': if (otherCurrent == null) { why = "%F needs a current file in the other pane"; return null; } sb.Append(qName(otherCurrent.Name)); break;
+                case 'd': sb.Append(qPath(dir)); break;
+                case 'D': sb.Append(qPath(otherDir)); break;
                 case 's':
                     var s = selected.Count > 0 ? selected : current != null ? new[] { current } : [];
                     if (s.Count == 0) { why = "%s needs a selection"; return null; }
-                    sb.Append(string.Join(" ", s.Select(x => RemoteExec.Quote(x.Name)))); break;
-                case 't': sb.Append(string.Join(" ", selected.Select(x => RemoteExec.Quote(x.Name)))); break;
+                    sb.Append(string.Join(" ", s.Select(x => qName(x.Name)))); break;
+                case 't': sb.Append(string.Join(" ", selected.Select(x => qName(x.Name)))); break;
                 default: sb.Append('%').Append(m); break;
             }
         }

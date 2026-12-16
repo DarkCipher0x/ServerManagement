@@ -194,6 +194,70 @@ public static partial class SelfTest
             var (sp4, sv4) = await Updater.DownloadAndVerifyAsync(pMsi with { ManifestSigned = true, Url = new Uri(setupUrl) }, null, CancellationToken.None, dlRoutes);
             if (sp4 != null || sv4.Verdict != UpdateVerdict.WrongProduct) throw new Exception("a signed manifest let a non-MSI through as the MSI: " + sv4.Verdict);
 
+            // ADR-129 (2026-11 review, gap 5): the staged installer, in a scratch staging root (never the installation's cache).
+            var stRoot = SecureStore.DataDir.TrimEnd('\\') + "-update-ready";
+            var stSrc = stRoot + "-src";
+            var stTarget = stRoot + "-target";
+            void StClean() { foreach (var stD in new[] { stRoot, stSrc, stTarget }) { try { if (Directory.Exists(stD) && (File.GetAttributes(stD) & FileAttributes.ReparsePoint) != 0) Directory.Delete(stD); else if (Directory.Exists(stD)) Directory.Delete(stD, true); } catch { } } }
+            try
+            {
+                StClean();
+                Directory.CreateDirectory(stSrc);
+                var stPkg = Path.Combine(stSrc, pSetup.FileName);
+                File.WriteAllBytes(stPkg, exeBytes);
+                var stInfo = pSetup with { ManifestSigned = true };
+                Updater.StagingRootOverride = stRoot;
+                static bool Refused(Action a) { try { a(); return false; } catch (IOException) { return true; } catch (UnauthorizedAccessException) { return true; } }
+                string stFirst;
+                using (var s1 = Updater.Stage(stPkg, stInfo, onlineRevocation: false))
+                {
+                    stFirst = s1.RunDir;
+                    if (Path.GetDirectoryName(s1.RunDir) != stRoot) throw new Exception("run folder outside the staging root: " + s1.RunDir);
+                    if (!Refused(() => new FileStream(s1.FilePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite).Dispose())) throw new Exception("the held copy could be opened for writing");
+                    if (!Refused(() => File.Delete(s1.FilePath)) || !File.Exists(s1.FilePath)) throw new Exception("the held copy could be deleted");
+                    if (!Refused(() => File.Move(s1.FilePath, s1.FilePath + ".x"))) throw new Exception("the held copy could be renamed");
+                    var stAcl = new DirectoryInfo(s1.RunDir).GetAccessControl();
+                    var stRules = stAcl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>().ToList();
+                    string[] stWide = { "S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-32-546", "S-1-5-4", "S-1-5-2" };
+                    if (!stAcl.AreAccessRulesProtected || stRules.Any(r => r.IsInherited) || stRules.Any(r => stWide.Contains(r.IdentityReference.Value)) || stRules.Count != 3)
+                        throw new Exception("run folder ACL: " + stAcl.GetSecurityDescriptorSddlForm(System.Security.AccessControl.AccessControlSections.Access));
+                    // icacls shows the DACL and the mandatory label (kept next to the scratch store as evidence).
+                    using (var stIc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "icacls.exe"), $"\"{s1.RunDir}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!)
+                    {
+                        var stOut = stIc.StandardOutput.ReadToEnd(); stIc.WaitForExit(10000);
+                        File.WriteAllText(stRoot + "-icacls.txt", stOut);
+                        if (!stOut.Contains("Mandatory") || !stOut.Contains("NR")) throw new Exception("no no-read-up label on the run folder: " + stOut);
+                    }
+                    // 2026-11-28 review: the staging root itself is made after the start-up labelling pass and is labelled too.
+                    using (var stIc2 = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "icacls.exe"), $"\"{stRoot}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!)
+                    {
+                        var stOut2 = stIc2.StandardOutput.ReadToEnd(); stIc2.WaitForExit(10000);
+                        if (!stOut2.Contains("Mandatory") || !stOut2.Contains("NR")) throw new Exception("no no-read-up label on the staging root: " + stOut2);
+                    }
+                }
+                using (var s2 = Updater.Stage(stPkg, stInfo, onlineRevocation: false))
+                    if (s2.RunDir == stFirst || Directory.Exists(stFirst)) throw new Exception("a run folder was reused or kept");
+                string? stTampered = null;
+                Updater.AfterStagingCopy = stP => { stTampered = Path.GetDirectoryName(stP); var stB = File.ReadAllBytes(stP); stB[^1] ^= 0xFF; File.WriteAllBytes(stP, stB); };
+                try { Updater.Stage(stPkg, stInfo, onlineRevocation: false).Dispose(); throw new Exception("a changed copy was accepted"); }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("SHA-256")) { }
+                finally { Updater.AfterStagingCopy = null; }
+                if (stTampered == null || Directory.Exists(stTampered)) throw new Exception("the run folder of a refused copy was kept");
+                Directory.Delete(stRoot, true);
+                Directory.CreateDirectory(stTarget);
+                using (var stMk = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), $"/d /c mklink /J \"{stRoot}\" \"{stTarget}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!)
+                    stMk.WaitForExit(10000);
+                if (!Directory.Exists(stRoot) || (File.GetAttributes(stRoot) & FileAttributes.ReparsePoint) == 0) throw new Exception("couldn't create the test junction");
+                try { Updater.Stage(stPkg, stInfo, onlineRevocation: false).Dispose(); throw new Exception("a junction as the staging folder was accepted"); }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("link")) { }
+                if (Directory.EnumerateFileSystemEntries(stTarget).Any() || Directory.Exists(stRoot)) throw new Exception("the junction was followed or kept");
+                try { Updater.Stage(stPkg, stInfo with { FileName = @"..\evil.exe" }, onlineRevocation: false).Dispose(); throw new Exception("a path as the file name was accepted"); }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("plain file name")) { }
+                Ok("staged installer (ADR-129): a fresh run folder per launch (protected DACL: this user, SYSTEM and Administrators, nothing inherited, no Users / Authenticated Users / Everyone), never reused; the copy is held open, so writing, deleting and renaming it fail; a copy changed between copy and re-open fails its SHA-256 and its run folder is deleted; a junction as the staging folder is refused and removed without following it; a path as the file name is refused");
+            }
+            catch (Exception ex) { Fail("staged installer (ADR-129)", ex); }
+            finally { Updater.StagingRootOverride = null; Updater.AfterStagingCopy = null; StClean(); }
+
             // Real Authenticode: a Microsoft-signed file, an unpinned publisher, then pinned; a tampered copy.
             string sigNote;
             var signedRef = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet", "dotnet.exe");
@@ -233,12 +297,21 @@ public static partial class SelfTest
             }
 
             // After an update: only the running version can confirm it.
+            // ConfirmPendingUpdate clears the staging folder: point it at a scratch root, never the installation's cache.
             var st = AppSettings.Current;
-            st.PendingUpdateVersion = App.Version; st.PendingUpdateFrom = "0.0.1";
-            if (Updater.ConfirmPendingUpdate()?.StartsWith("Update verified") != true || st.PendingUpdateVersion != "") throw new Exception("confirm ok");
-            st.PendingUpdateVersion = "9.9.9"; st.PendingUpdateFrom = App.Version;
-            if (Updater.ConfirmPendingUpdate()?.Contains("did not complete") != true) throw new Exception("confirm failed update");
-            if (Updater.ConfirmPendingUpdate() != null) throw new Exception("pending not cleared");
+            var cpRoot = SecureStore.DataDir.TrimEnd('\\') + "-update-ready-confirm";
+            Updater.StagingRootOverride = cpRoot;
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(cpRoot, "old-run"));
+                st.PendingUpdateVersion = App.Version; st.PendingUpdateFrom = "0.0.1";
+                if (Updater.ConfirmPendingUpdate()?.StartsWith("Update verified") != true || st.PendingUpdateVersion != "") throw new Exception("confirm ok");
+                if (Directory.Exists(cpRoot)) throw new Exception("the scratch staging root was not cleared");
+                st.PendingUpdateVersion = "9.9.9"; st.PendingUpdateFrom = App.Version;
+                if (Updater.ConfirmPendingUpdate()?.Contains("did not complete") != true) throw new Exception("confirm failed update");
+                if (Updater.ConfirmPendingUpdate() != null) throw new Exception("pending not cleared");
+            }
+            finally { Updater.StagingRootOverride = null; try { if (Directory.Exists(cpRoot)) Directory.Delete(cpRoot, true); } catch { } }
             if (!PrivacyReport.Endpoints().Any(e => e.Service == "Update service" && e.Class == NetClass.External && e.State.Contains(Updater.Enabled ? "only when you click" : "DISABLED"))) throw new Exception("privacy listing");
             Ok($"updates: manifest rules (newer only, same https host, file=version, no traversal/query, checksum + size, strict schema; 12 bad manifests refused), 404/redirect/OK via fake server, unsigned package refused as NOT signed + hash/size mismatches, nothing left on disk; {sigNote}; {msiNote}; post-install confirmation (verified / did not complete); privacy listing");
         }
@@ -290,6 +363,7 @@ public static partial class SelfTest
             Ok($"report rules on canned evidence ({findings.Count} findings) + Markdown/HTML render");
         }
         catch (Exception ex) { Fail("report rules/render", ex); }
+        await ReportDocumentAsync(sharedRun);   // 0.6.55: the report screens as documents (SelfTest.ReportDocument.cs)
 
         // AI client guards: redaction, local-endpoint detection, JSON extraction.
         try

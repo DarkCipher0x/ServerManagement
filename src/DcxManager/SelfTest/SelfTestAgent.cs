@@ -720,7 +720,7 @@ public static class AgentTests
             var r4 = await Capabilities.RunAsync("terminal_run", A(("command", "Remove-Item C:\\dcx-never -Recurse -Force"), ("purpose", "destructive")), yes, CancellationToken.None);
             if (confirms.Count != 4 || !r2.StartsWith("User declined") || !r3.StartsWith("User declined") || confirms[3].Type != t.Title) throw new Exception("non-read-only must review: " + string.Join(" | ", confirms));
             if (TerminalBridge.WhyNotAuto(t, CommandRisk.Assess("top")) is null || TerminalBridge.WhyNotAuto(t, CommandRisk.Assess("tail -f /var/log/syslog")) is null || TerminalBridge.WhyNotAuto(t, CommandRisk.Assess("sudo ls")) is null
-                || TerminalBridge.WhyNotAuto(t, CommandRisk.Assess("df -h")) is not null || TerminalBridge.WhyNotAuto(t, CommandRisk.Assess("ping -c 3 1.1.1.1")) is not null || TerminalBridge.WhyNotAuto(t, CommandRisk.Assess("sed -n 's/a/b/w out' f")) is null)
+                || TerminalBridge.WhyNotAuto(t, CommandRisk.Assess("df -h")) is not null || TerminalBridge.WhyNotAuto(t, CommandRisk.Assess("ping -c 3 1.1.1.1")) != "it can reach the network" || TerminalBridge.WhyNotAuto(t, CommandRisk.Assess("sed -n 's/a/b/w out' f")) is null)
                 throw new Exception("auto-run rules");
             // Read the screen (masked, fenced), send keys (always reviewed), interrupt, switch target, open session.
             var screen = await Capabilities.RunAsync("terminal_read_screen", A(("lines", "40")), yes, CancellationToken.None);
@@ -782,7 +782,9 @@ public static class AgentTests
             var before = await Echo(false);
             var after = await Echo(true);
             report.AppendLine($"Terminal echo while other UI work runs (local PowerShell): {before:0} ms → {after:0} ms (median of 8)");
-            if (after > before) throw new Exception($"echo {before:0} → {after:0} ms");
+            // Two medians of a real PowerShell's echo on a busy machine: a few ms either way is noise (a strict "after <=
+            // before" failed now and then). Quick flush must not be clearly slower.
+            if (after > before + Math.Max(15, before * 0.25)) throw new Exception($"echo {before:0} → {after:0} ms");
             ok($"terminal typing latency: echo posted to the page {before:0} ms → {after:0} ms (median of 8, with background UI work competing); keystrokes are written off the UI thread in order");
         }
         catch (Exception ex) { fail("AI Engineer terminal control / typing latency", ex); }

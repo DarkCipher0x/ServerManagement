@@ -332,6 +332,13 @@ Infrastructure → ＋ Add ▾ → Red Hat Satellite / Foreman + Katello. Enter 
 **Changes:** ⟳ Sync repository, ⇪ Publish new version and ⇢ Promote latest version (to a lifecycle environment by name) are followed to the end of their Foreman task; ⛨ Install applicable security errata and ⌨ Run a command run through remote execution on that one host and show the output. PRODUCTION providers ask for the usual confirmation.
 **Not covered:** provisioning (new hosts, compute resources), host groups, activation keys and Satellite's Ansible roles are left to the Satellite web UI or `hammer` — open the web UI in a Portal browser tab.
 
+## Red Hat Ansible Automation Platform / AWX
+keywords: ansible, aap, automation platform, awx, tower, controller, job template, workflow, survey, launch, inventory, project, sync, token, gateway, private ca, certificate
+Infrastructure → ＋ Add ▾ → Red Hat Ansible Automation Platform / AWX. Enter the https address (the platform gateway for AAP 2.5+, the controller for 2.4 or AWX; the API is found by itself) and a vault credential whose password is an API token (AAP 2.5+: your user → API tokens; 2.4 / AWX: Users → Tokens). Least privilege: a dedicated user with the Auditor role and a Read-scoped token to look; Execute on the templates you launch and a Write-scoped token to launch.
+**Security:** https only; the token goes only in the Authorization header. The certificate is checked by Windows, pinned on first use if self-signed, or, for your organisation's own CA, right-click the provider → "Trust a private CA…" and choose the root CA certificate: that CA is then trusted for this connection only, the host name must still match, and there is no "ignore certificate errors". Read-only until "Allow changes"; a superuser token is warned about.
+**Seen:** organizations, inventories (hosts, failing hosts), hosts, projects (last update), job templates and workflows (last run), and the 50 most recent jobs; a job's output.
+**Changes:** ▶ Launch (a limit and check mode when the template prompts for them), ⟳ Sync project and ■ Cancel job, each followed to its end. A template with a survey or launch-time passwords is launched from Ansible → Red Hat Ansible Automation Platform (API): pick the connection, ↻ Templates, the template, then ▶ Launch. The survey and passwords are asked then and never stored; the job's output streams into the output box and ■ Stop cancels the job in AAP. The audit log records the template, limit and job id, never extra vars, answers or passwords.
+
 ## UniFi Network and Site Manager
 keywords: unifi, ubiquiti, udm, ucg, unifi os, network application, access point, switch, gateway, poe, power cycle, adopt, guest, voucher, hotspot, wifi, ssid, vlan, firewall, site manager, api.ui.com, cloud connector, isp metrics, api key
 Infrastructure → ＋ Add ▾ → **UniFi Network (API key)**: the console's https address (e.g. https://192.168.1.1, or https://unifi.lan:8443 for a self-hosted Network server) or, from anywhere, **Ubiquiti Cloud Connector** with the console's id; and a vault credential whose password is the API key (UniFi Network → Settings → Control Plane → Integrations; Network 9.0 or later). **UniFi Site Manager** (api.ui.com) takes a key from unifi.ui.com → Settings → API Keys and shows every console, site and device your account has.
@@ -674,9 +681,10 @@ The AI never types into your terminals. It analyses automatically; anything it w
 ## Claude Code with a local model
 keywords: claude, claude code, local claude, anthropic, ollama launch, agent, cli
 module: ai
-If Claude Code is installed and Ollama 0.14+ is running, Settings → AI engine → "Open Claude Code (local)" (or "⌁ Open in Claude Code" on a report) starts Claude Code in a console window, pointed at Ollama (ANTHROPIC_BASE_URL) and using your local model, in a workspace folder (Documents\DarkCipher\claude-workspace by default).
-Claude's own models don't run locally — this is the Claude Code agent driven by your open-weight model, so nothing leaves your machines. Non-essential traffic and telemetry are disabled for that session.
-Install Claude Code from PowerShell: irm https://claude.ai/install.ps1 | iex. Pick a model with a large context and good tool use (for example qwen3-coder or gpt-oss:20b) in "Claude Code model".
+Settings → AI engine → "Open Claude Code" (or "⌁ Open in Claude Code" on a report) starts Claude Code in a console window, in a workspace folder (Documents\DarkCipher\claude-workspace by default). It follows your AI engine:
+- **Anthropic Messages API (the Claude API):** real Claude Code with Claude's models. It signs in the way Claude Code always does (its own /login the first time); the app's API key is not handed to it, because Claude Code runs commands that could read it. "Claude Code model" can name a Claude model (for example sonnet); empty uses Claude Code's default. What Claude Code reads goes to Anthropic.
+- **Any other engine:** Ollama 0.14+ must be running. Claude Code is pointed at it (ANTHROPIC_BASE_URL) and uses your local model, so nothing leaves your machines. Pick a model with a large context and good tool use (for example qwen3-coder or gpt-oss:20b) in "Claude Code model".
+Non-essential traffic and telemetry are disabled for that session. Install Claude Code from PowerShell: irm https://claude.ai/install.ps1 | iex.
 
 ## Help and FAQ assistant
 keywords: help, faq, f1, how do i, search help, assistant help

@@ -55,7 +55,7 @@ public static class RdpLauncher
             var file = Path.Combine(dir, $"{h.Id}.rdp");
             File.WriteAllText(file, RdpFile(h), new UnicodeEncoding(false, true));
 
-            string target = "TERMSRV/" + h.Address;
+            string target = "TERMSRV/" + new string(h.Address.Where(ch => !char.IsControl(ch)).ToArray());   // as the .rdp file's "full address"
             bool wroteCred = false;
             var user = UserName(h);
             if (SshConnector.CredentialFor(h) is { Kind: CredentialKind.Password, Secret.Length: > 0 } c)
@@ -108,8 +108,11 @@ public static class RdpLauncher
         var r = h.Rdp;
         var sb = new StringBuilder();
         void L(string s) => sb.Append(s).Append("\r\n");
-        L($"full address:s:{h.Address}{(h.Port != 3389 ? ":" + h.Port : "")}");
-        L($"username:s:{UserName(h)}");
+        // Host data can come from a shared library, an import or an add-on: a line break in a value would add settings of
+        // its own (drive redirection, say), so values lose control characters.
+        static string V(string s) => new(s.Where(c => !char.IsControl(c)).ToArray());
+        L($"full address:s:{V(h.Address)}{(h.Port != 3389 ? ":" + h.Port : "")}");
+        L($"username:s:{V(UserName(h))}");
         L($"screen mode id:i:{(r.FullScreen ? 2 : 1)}");
         if (!r.FullScreen) { L($"desktopwidth:i:{Math.Clamp(r.Width, 640, 8192)}"); L($"desktopheight:i:{Math.Clamp(r.Height, 480, 8192)}"); L("smart sizing:i:1"); L("dynamic resolution:i:1"); }
         L($"use multimon:i:{(r.MultiMonitor ? 1 : 0)}");
@@ -127,7 +130,7 @@ public static class RdpLauncher
         L("authentication level:i:2");   // warn if the server can't be authenticated
         L("prompt for credentials:i:0");
         L("enablecredsspsupport:i:1");
-        if (r.Gateway.Trim().Length > 0) { L($"gatewayhostname:s:{r.Gateway.Trim()}"); L("gatewayusagemethod:i:1"); L("gatewaycredentialssource:i:0"); L("gatewayprofileusagemethod:i:1"); }
+        if (r.Gateway.Trim().Length > 0) { L($"gatewayhostname:s:{V(r.Gateway.Trim())}"); L("gatewayusagemethod:i:1"); L("gatewaycredentialssource:i:0"); L("gatewayprofileusagemethod:i:1"); }
         else L("gatewayusagemethod:i:4");
         return sb.ToString();
     }

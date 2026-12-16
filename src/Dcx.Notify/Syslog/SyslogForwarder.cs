@@ -201,9 +201,8 @@ public static class SyslogForwarder
         if (pin.Length == 0) return errors == SslPolicyErrors.None;
         static string Sha(X509Certificate c) => Convert.ToHexString(SHA256.HashData(c.GetRawCertData()));
         if (Sha(cert).Equals(pin, StringComparison.OrdinalIgnoreCase)) return true;   // the collector's own certificate
-        // A pinned CA: the chain must lead to it and the name must match.
-        return (errors & SslPolicyErrors.RemoteCertificateNameMismatch) == 0
-               && chain != null && chain.ChainElements.Cast<X509ChainElement>().Skip(1).Any(e => Sha(e.Certificate).Equals(pin, StringComparison.OrdinalIgnoreCase));
+        // A pinned CA: the leaf must really chain to it (signatures, dates, server-auth use) and the name must match.
+        return DcxManager.Infra.TlsPin.ChainsToPinnedCa(cert, chain, errors, pin);
     }
 
     private static X509Certificate2? ClientCertificate()

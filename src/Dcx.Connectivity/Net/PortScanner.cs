@@ -44,7 +44,8 @@ public static class PortScanner
     {
         Services.Restrictions.Demand("network.scan", "you");   // 0.5.1: Group Policy can turn scanning off
         if (hosts.Count > 0) Services.Offline.EnforceStatic(hosts[0], "a port scan");
-        var targets = Services.Offline.On ? hosts.Where(h => Services.Offline.Quick(h).Allowed != false).ToList() : hosts.ToList();
+        // 2026-12 sweep: a name the static rule can't place is resolved first (it was connected to unchecked).
+        var targets = await Services.Offline.AllowedTargetsAsync(hosts, "a port scan", ct);
         long total = (long)targets.Count * ports.Count, done = 0;
         int lastPct = -1;
         using var gate = new SemaphoreSlim(Math.Clamp(parallel, 1, 512));

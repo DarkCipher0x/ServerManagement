@@ -2,7 +2,9 @@
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.AccessControl;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -348,6 +350,7 @@ public static class Updater
     {
         var dir = Path.Combine(AppInfo.ShareDir, "update-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(dir);
+        NoReadUp.Apply(dir);   // ADR-126: made during the session, after the start-up labelling pass
         var path = Path.Combine(dir, info.FileName);
         try
         {
@@ -374,13 +377,14 @@ public static class Updater
     private static void TryDelete(string dir) { try { Directory.Delete(dir, true); } catch { } }
 
     /// <summary>All checks on a downloaded package, cheapest first. Public for the self-test.</summary>
-    public static VerifyResult Verify(string path, UpdateInfo info, IReadOnlyCollection<string>? trusted = null, bool onlineRevocation = true)
+    public static VerifyResult Verify(string path, UpdateInfo info, IReadOnlyCollection<string>? trusted = null, bool onlineRevocation = true, FileStream? held = null)
     {
         trusted ??= TrustedPublisherThumbprints;
-        var len = new FileInfo(path).Length;
+        // ADR-129: with a held handle, size, hash and header are read through it (the very bytes that will be installed).
+        var len = held?.Length ?? new FileInfo(path).Length;
         if (len != info.Bytes) return new(UpdateVerdict.SizeMismatch, $"Size {len:N0} bytes, announced {info.Bytes:N0}; refused.");
-        using (var fs = File.OpenRead(path))
-            if (!Convert.ToHexString(SHA256.HashData(fs)).Equals(info.Sha256, StringComparison.OrdinalIgnoreCase)) return new(UpdateVerdict.HashMismatch, "The SHA-256 doesn't match the published checksum (damaged or substituted); refused.");
+        using (var fs = held == null ? File.OpenRead(path) : null)
+            if (!Convert.ToHexString(SHA256.HashData(fs ?? Rewound(held!))).Equals(info.Sha256, StringComparison.OrdinalIgnoreCase)) return new(UpdateVerdict.HashMismatch, "The SHA-256 doesn't match the published checksum (damaged or substituted); refused.");
         string how, signer;
         if (info.ManifestSigned)
         {
@@ -396,7 +400,8 @@ public static class Updater
         if (info.IsSetup)
         {
             if (!info.ManifestSigned) return new(UpdateVerdict.WrongProduct, "A setup program is only accepted with signed update information; refused.");
-            using var fs = File.OpenRead(path);
+            using var own = held == null ? File.OpenRead(path) : null;
+            var fs = own ?? Rewound(held!);
             if (fs.ReadByte() != 'M' || fs.ReadByte() != 'Z') return new(UpdateVerdict.WrongProduct, "The setup program isn't a Windows program; refused.");
             return new(UpdateVerdict.Verified, $"Verified: size and SHA-256 match, {how}; the setup program for {info.Version}.", signer);
         }
@@ -435,27 +440,124 @@ public static class Updater
 
     /// <summary>Where a verified installer waits while the app closes (the share folder is wiped at exit, which could race
     /// the installer reading it); cleared on the next start.</summary>
-    private static string StagingDir => Path.Combine(AppInfo.CacheDir, "update-ready");
+    private static string StagingDir => (TestMode.Running ? StagingRootOverride : null) ?? Path.Combine(AppInfo.CacheDir, "update-ready");   // the override only in the self-test
+
+    /// <summary>Self-test only: a scratch staging root, so the test never touches the installation's cache.</summary>
+    public static string? StagingRootOverride { get; set; }
+
+    /// <summary>Self-test only: runs between the copy and the re-open (to change the copy, which must then be refused).</summary>
+    public static Action<string>? AfterStagingCopy { get; set; }
+
+    /// <summary>A verified installer in its own run folder, held open for reading with read-only sharing, so nobody can
+    /// write, rename or delete it until <see cref="Dispose"/> (ADR-129).</summary>
+    public sealed class StagedInstaller : IDisposable
+    {
+        public required string RunDir { get; init; }
+        public required string FilePath { get; init; }
+        public required FileStream Held { get; init; }
+        public void Dispose() { try { Held.Dispose(); } catch { } }
+    }
+
+    private static StagedInstaller? heldInstaller;   // keeps the handle alive while msiexec runs
+
+    private static Stream Rewound(Stream s) { s.Seek(0, SeekOrigin.Begin); return s; }
+
+    /// <summary>ADR-129 (2026-11 review, gap 5): copies the package into a new run folder (protected DACL: this user,
+    /// SYSTEM and Administrators only, nothing inherited, and the "no read up" label), re-opens the copy so that nobody can
+    /// change it, and verifies the bytes through that handle. Any failure deletes the run folder and throws.</summary>
+    public static StagedInstaller Stage(string path, UpdateInfo info, IReadOnlyCollection<string>? trusted = null, bool onlineRevocation = true)
+    {
+        if (info.FileName.Length == 0 || Path.GetFileName(info.FileName) != info.FileName || info.FileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new InvalidOperationException("The installer's file name isn't a plain file name; refused.");
+        var run = NewStagingRun();
+        FileStream? held = null;
+        try
+        {
+            var staged = Path.Combine(run, info.FileName);
+            using (var src = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var dst = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                src.CopyTo(dst);
+            if (TestMode.Running) AfterStagingCopy?.Invoke(staged);
+            // From here until the installer has started, the copy can be read but not written, renamed or deleted.
+            held = new FileStream(staged, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if ((File.GetAttributes(staged) & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException("The staged installer is a link; refused.");
+            var again = Verify(staged, info, trusted, onlineRevocation, held);
+            if (!again.Ok) throw new InvalidOperationException(again.Message);
+            return new StagedInstaller { RunDir = run, FilePath = staged, Held = held };
+        }
+        catch
+        {
+            held?.Dispose();
+            TryDelete(run);
+            throw;
+        }
+    }
+
+    /// <summary>A new run folder under the staging root, never reused. A root that is a link (junction or symbolic link) is
+    /// refused and the link removed (never what it points at); earlier runs are deleted.</summary>
+    private static string NewStagingRun()
+    {
+        var root = StagingDir;
+        if (Directory.Exists(root) && (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+        {
+            try { Directory.Delete(root); } catch { }
+            AuditLog.Write("app", "app", "update staging folder refused", "it was a link (junction or symbolic link); the link was removed");
+            throw new InvalidOperationException("The update staging folder was a link (junction or symbolic link); refused. Try the update again.");
+        }
+        Directory.CreateDirectory(root);
+        NoReadUp.Apply(root);   // ADR-126: the staging root is deleted at every start, so it is always made after the labelling pass
+        foreach (var old in Directory.GetDirectories(root)) TryDelete(old);
+        foreach (var f in Directory.GetFiles(root)) { try { File.Delete(f); } catch { } }
+        var run = Path.Combine(root, Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant());
+        if (Directory.Exists(run)) throw new InvalidOperationException("The update staging folder already exists; refused.");
+        new DirectoryInfo(run).Create(ProtectedDacl());
+        if ((File.GetAttributes(run) & FileAttributes.ReparsePoint) != 0 || !new DirectoryInfo(run).GetAccessControl().AreAccessRulesProtected)
+        {
+            TryDelete(run);
+            throw new InvalidOperationException("The update staging folder couldn't be locked down; refused.");
+        }
+        NoReadUp.Apply(run);
+        return run;
+    }
+
+    private static DirectorySecurity ProtectedDacl()
+    {
+        var ds = new DirectorySecurity();
+        ds.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        const InheritanceFlags Inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        foreach (var sid in new[] { WindowsIdentity.GetCurrent().User!, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null) })
+            ds.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, Inherit, PropagationFlags.None, AccessControlType.Allow));
+        return ds;
+    }
+
+    private static void HoldUntilExit(StagedInstaller staged, System.Diagnostics.Process p)
+    {
+        heldInstaller = staged;
+        p.EnableRaisingEvents = true;
+        p.Exited += (_, _) => { staged.Dispose(); if (ReferenceEquals(heldInstaller, staged)) heldInstaller = null; };
+        if (p.HasExited) staged.Dispose();
+    }
 
     /// <summary>Starts the installer's normal UI for an already verified package (the user sees the setup program or
     /// Windows' installer, and UAC). The package is copied to its own folder and verified again there first. The app
     /// records what it expects so the next start can say whether the update really happened.</summary>
     public static void LaunchInstaller(string path, UpdateInfo info)
     {
-        TryDelete(StagingDir);
-        Directory.CreateDirectory(StagingDir);
-        var staged = Path.Combine(StagingDir, info.FileName);
-        File.Copy(path, staged, true);
-        var again = Verify(staged, info);
-        if (!again.Ok) { TryDelete(StagingDir); throw new InvalidOperationException(again.Message); }
+        var staged = Stage(path, info);   // ADR-129: a fresh locked-down run folder, the copy held open and verified through it
         AppSettings.Current.PendingUpdateVersion = info.Version.ToString();
         AppSettings.Current.PendingUpdateFrom = AppInfo.Version;
         AppSettings.Save();
         AuditLog.Write("you", "app", "update installer started", $"{AppInfo.Version} → {info.Version} ({(info.IsSetup ? "setup program" : "MSI")})");
-        var psi = info.IsSetup
-            ? new System.Diagnostics.ProcessStartInfo(staged) { UseShellExecute = false, WorkingDirectory = StagingDir }
-            : new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "msiexec.exe"), $"/i \"{staged}\"") { UseShellExecute = false };
-        System.Diagnostics.Process.Start(psi);
+        try
+        {
+            var psi = info.IsSetup
+                ? new System.Diagnostics.ProcessStartInfo(staged.FilePath) { UseShellExecute = false, WorkingDirectory = staged.RunDir }
+                : new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "msiexec.exe"), $"/i \"{staged.FilePath}\"") { UseShellExecute = false };
+            var p = System.Diagnostics.Process.Start(psi) ?? throw new InvalidOperationException("The installer didn't start.");
+            if (info.IsSetup) staged.Dispose();   // a running program's file is mapped by Windows: it can't be changed any more
+            else HoldUntilExit(staged, p);        // msiexec reads the package while it runs: held until it ends (or this app does)
+        }
+        catch { staged.Dispose(); TryDelete(staged.RunDir); throw; }
     }
 
     /// <summary>On start: if an update was started, compare the running version with what was expected.

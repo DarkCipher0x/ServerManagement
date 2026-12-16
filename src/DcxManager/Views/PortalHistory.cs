@@ -33,7 +33,10 @@ public static class PortalHistory
         try
         {
             var env = await WebHost.EnvironmentAsync();
-            foreach (var profile in Portals.ProfilesInUse().Prepend("").Distinct(StringComparer.OrdinalIgnoreCase))
+            // ADR-132: and the pin profiles that exist (a hidden controller would otherwise create the others).
+            var ebw = System.IO.Path.Combine(WebHost.UserDataFolder, "EBWebView");
+            var pinned = System.IO.Directory.Exists(ebw) ? System.IO.Directory.GetDirectories(ebw, "WV2Profile_dcxpin-*").Select(d => System.IO.Path.GetFileName(d)["WV2Profile_".Length..]).Where(Portals.PinProfileInUse) : Enumerable.Empty<string>();
+            foreach (var profile in Portals.ProfilesInUse().Concat(pinned).Prepend("").Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 var opts = env.CreateCoreWebView2ControllerOptions();
                 opts.ProfileName = profile.Length == 0 ? null : profile;
